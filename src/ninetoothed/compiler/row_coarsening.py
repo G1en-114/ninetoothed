@@ -47,6 +47,7 @@ def coarsen_row_reductions(compiler, request, compilation):
 
     from ninetoothed.compiler.driver import _compile_kernel
     from ninetoothed.compiler.passes import default_spec
+    from ninetoothed.compiler.row_reductions import LAUNCH_CHECKED_SIZES
     from ninetoothed.tensor import ROW_COARSENING
 
     token = ROW_COARSENING.set(rows)
@@ -76,7 +77,7 @@ def coarsen_row_reductions(compiler, request, compilation):
         pass_options = dict(request.pass_options or {})
         pass_options[GROUP_PASS] = dict(pass_options.get(GROUP_PASS, {})) | {
             # The coarsened launch checks these and falls back when they fail.
-            "launch_checked_sizes": True
+            LAUNCH_CHECKED_SIZES: True
         }
         coarsened = _compile_kernel(
             replace(request, pipeline=pipeline, pass_options=pass_options),

@@ -100,7 +100,9 @@ class Compiler:
 
     def compile(self, request: CompileRequest) -> Compilation:
         from ninetoothed.compiler.row_coarsening import coarsen_row_reductions
+        from ninetoothed.compiler.row_reductions import reject_internal_options
 
+        reject_internal_options(request.pass_options)
         compilation = _compile_kernel(request, module=self.frontend(request))
 
         return coarsen_row_reductions(self, request, compilation) or compilation

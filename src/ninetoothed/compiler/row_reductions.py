@@ -1,10 +1,27 @@
 """Backend-neutral grouping of already arranged independent reduction rows."""
 
+from collections.abc import Mapping
 from dataclasses import replace
 
 from ninetoothed.backends.core import Target
 from ninetoothed.compiler.passes import HARDWARE_INDEPENDENT, Pass
 from ninetoothed.compiler.reduction_geometry import reduction_inputs_share_domain
+
+#: Internal option of the row-grouping pass.  It lets the domain proof equate
+#: different tensors' size symbols, which is only sound when every launch
+#: checks the equalities and falls back when they fail.  Automatic row
+#: coarsening sets it on its own compile; public requests may not.
+LAUNCH_CHECKED_SIZES = "launch_checked_sizes"
+
+
+def reject_internal_options(pass_options):
+    """Reject internal row-grouping options in a public compile request."""
+    for options in (pass_options or {}).values():
+        if isinstance(options, Mapping) and LAUNCH_CHECKED_SIZES in options:
+            raise ValueError(
+                f"`{LAUNCH_CHECKED_SIZES}` is internal to automatic row "
+                "coarsening and cannot be requested."
+            )
 
 
 class GroupReductionRows(Pass):
@@ -24,7 +41,7 @@ class GroupReductionRows(Pass):
     def run(self, program, context):
         options = dict(context.pass_options.get(self.name, {}))
 
-        if options.keys() - {"rows", "launch_checked_sizes"}:
+        if options.keys() - {"rows", LAUNCH_CHECKED_SIZES}:
             raise ValueError(
                 "Row grouping only accepts a physical row count and "
                 "`launch_checked_sizes`."
@@ -34,7 +51,7 @@ class GroupReductionRows(Pass):
         # that checks the equalities at every launch and falls back when they
         # fail; automatic Triton row coarsening opts in, nothing else does.
         launch_checked_sizes = (
-            options.pop("launch_checked_sizes", False) is True
+            options.pop(LAUNCH_CHECKED_SIZES, False) is True
             and context.resolved_target.backend == Target.TRITON
         )
 
