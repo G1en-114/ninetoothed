@@ -14,7 +14,11 @@ the existing row-grouping pass, and keeps the result only when the backend
 proves a block row-group schedule for it.  Anything else keeps the original
 compilation, so the transformation never changes which kernels compile.
 
-Set ``NINETOOTHED_ROW_COARSENING=0`` to disable it.
+Set ``NINETOOTHED_ROW_COARSENING=0`` to disable it.  A platform profile can
+tune or disable it through ``metadata["triton_row_coarsening"]`` with the keys
+``enabled``, ``target_elements`` and ``max_rows``; the environment variables
+``NINETOOTHED_ROW_COARSENING_ELEMENTS`` and ``NINETOOTHED_ROW_COARSENING_MAX_ROWS``
+override the two sizes, e.g. to sweep them on a new device.
 """
 
 import os
@@ -23,9 +27,13 @@ from dataclasses import replace
 from ninetoothed.backends.core import Target
 
 ENVIRONMENT_VARIABLE = "NINETOOTHED_ROW_COARSENING"
+ELEMENTS_VARIABLE = "NINETOOTHED_ROW_COARSENING_ELEMENTS"
+MAX_ROWS_VARIABLE = "NINETOOTHED_ROW_COARSENING_MAX_ROWS"
+PROFILE_KEY = "triton_row_coarsening"
 GROUP_PASS = "ssa.group_reduction_rows"
 
-#: Elements per coarsened tile; 512-1024 was fastest for widths 8-64.
+#: Default elements per coarsened tile; 512-1024 was fastest for widths 8-64
+#: on an RTX 5070 Laptop.
 TARGET_ELEMENTS = 1024
 MAX_ROWS = 64
 
@@ -111,9 +119,49 @@ def coarsening_rows(request, compilation):
     if extent < 1 or extent & (extent - 1):
         return None
 
-    rows = min(MAX_ROWS, TARGET_ELEMENTS // extent)
+    parameters = coarsening_parameters(compilation.target)
+
+    if parameters is None:
+        return None
+
+    target_elements, max_rows = parameters
+    rows = min(max_rows, target_elements // extent)
 
     return rows if rows >= 2 else None
+
+
+def coarsening_parameters(target):
+    """Return ``(target_elements, max_rows)`` for ``target``, or ``None`` if off."""
+    platform = getattr(target, "platform", None)
+    settings = dict(getattr(platform, "metadata", {}).get(PROFILE_KEY, {}))
+
+    if not settings.get("enabled", True):
+        return None
+
+    target_elements = _positive_power_of_two(
+        os.environ.get(ELEMENTS_VARIABLE, settings.get("target_elements")),
+        TARGET_ELEMENTS,
+        "target_elements",
+    )
+    max_rows = _positive_power_of_two(
+        os.environ.get(MAX_ROWS_VARIABLE, settings.get("max_rows")),
+        MAX_ROWS,
+        "max_rows",
+    )
+
+    return target_elements, max_rows
+
+
+def _positive_power_of_two(value, default, name):
+    if value is None:
+        return default
+
+    number = int(value)
+
+    if number < 1 or number & (number - 1):
+        raise ValueError(f"Row coarsening `{name}` must be a positive power of two.")
+
+    return number
 
 
 def _uniformly_coarsened(module, rows):

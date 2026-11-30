@@ -1,5 +1,7 @@
 """Unit-row reductions are recompiled as multi-row block programs."""
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 
@@ -7,7 +9,15 @@ import ninetoothed
 import ninetoothed.language as ntl
 from ninetoothed import Tensor
 from ninetoothed.compiler import DEFAULT_COMPILER, CompileRequest
-from ninetoothed.compiler.row_coarsening import ENVIRONMENT_VARIABLE
+from ninetoothed.compiler.row_coarsening import (
+    ELEMENTS_VARIABLE,
+    ENVIRONMENT_VARIABLE,
+    MAX_ROWS,
+    MAX_ROWS_VARIABLE,
+    PROFILE_KEY,
+    TARGET_ELEMENTS,
+    coarsening_parameters,
+)
 from tests.utils import get_available_devices
 
 
@@ -113,6 +123,42 @@ def test_ineligible_kernels_keep_their_schedule(monkeypatch):
     disabled = _compile(*_cases(16)["softmax"])
     assert "row_coarsening" not in disabled.artifact.metadata
     assert disabled.artifact.metadata["program_mode"]["vector"]
+
+
+def _target(**settings):
+    metadata = {PROFILE_KEY: settings} if settings else {}
+    return SimpleNamespace(platform=SimpleNamespace(metadata=metadata))
+
+
+def test_platform_profiles_tune_or_disable_coarsening(monkeypatch):
+    monkeypatch.delenv(ELEMENTS_VARIABLE, raising=False)
+    monkeypatch.delenv(MAX_ROWS_VARIABLE, raising=False)
+
+    assert coarsening_parameters(_target()) == (TARGET_ELEMENTS, MAX_ROWS)
+    assert coarsening_parameters(_target(target_elements=512, max_rows=16)) == (
+        512,
+        16,
+    )
+    assert coarsening_parameters(_target(enabled=False)) is None
+
+    monkeypatch.setenv(ELEMENTS_VARIABLE, "256")
+    assert coarsening_parameters(_target(target_elements=512)) == (256, MAX_ROWS)
+
+    monkeypatch.setenv(MAX_ROWS_VARIABLE, "24")
+    with pytest.raises(ValueError, match="power of two"):
+        coarsening_parameters(_target())
+
+
+def test_environment_sizes_change_the_rows(monkeypatch):
+    monkeypatch.setenv(ELEMENTS_VARIABLE, "256")
+    monkeypatch.setenv(MAX_ROWS_VARIABLE, "8")
+
+    assert _compile(*_cases(16)["row_sum"]).artifact.metadata["row_coarsening"] == {
+        "rows": 8
+    }
+    assert _compile(*_cases(64)["row_sum"]).artifact.metadata["row_coarsening"] == {
+        "rows": 4
+    }
 
 
 @pytest.mark.parametrize("device", get_available_devices())
