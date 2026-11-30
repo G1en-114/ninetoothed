@@ -13,6 +13,7 @@ import torch
 import ninetoothed
 import ninetoothed.language as ntl
 from ninetoothed import Tensor
+from ninetoothed.backends.materializers.triton import _runtime_vector_validator
 from ninetoothed.compiler import DEFAULT_COMPILER, CompileRequest
 from ninetoothed.compiler.passes import default_spec
 from tests.utils import get_available_devices
@@ -64,6 +65,25 @@ def test_dynamic_outer_domain_uses_block_row_groups():
     assert len(group["program_constraints"]) == 2
 
 
+def test_dynamic_row_groups_allow_different_tails_in_matching_tiles():
+    compilation = DEFAULT_COMPILER.compile(
+        CompileRequest(
+            arrangement=_arrangement,
+            application=_softmax,
+            tensors=_tensors(),
+            backend="triton",
+            pipeline=_pipeline(),
+            max_num_configs=1,
+            kernel_name="dynamic_row_groups_different_tails",
+        )
+    )
+
+    # Both tensors have two row tiles. The output store masks the last row.
+    _runtime_vector_validator(compilation)(
+        {"x": torch.empty((32, 8)), "out": torch.empty((31, 8))}
+    )
+
+
 @pytest.mark.parametrize("device", get_available_devices())
 @pytest.mark.parametrize("rows", (1, 15, 16, 1000))
 def test_dynamic_row_groups_match_torch(device, rows):
@@ -105,4 +125,6 @@ def test_dynamic_row_groups_reject_mismatched_domains(device, x_shape, out_shape
     kernel(torch.randn((16, 8), device=device), torch.empty((16, 8), device=device))
 
     with pytest.raises(ValueError, match="do not match"):
-        kernel(torch.randn(x_shape, device=device), torch.empty(out_shape, device=device))
+        kernel(
+            torch.randn(x_shape, device=device), torch.empty(out_shape, device=device)
+        )

@@ -48,6 +48,15 @@ def _input_bias_application(x, bias, out):
     out = x + ntl.sum(x + bias, axis=1)[:, None]  # noqa: F841
 
 
+def _residual_arrangement(x, residual, out):
+    return tuple(tensor.tile((4, 8)) for tensor in (x, residual, out))
+
+
+def _residual_application(x, residual, out):
+    value = x + residual
+    out = value + ntl.sum(value, axis=1)[:, None]  # noqa: F841
+
+
 def _atomic_bias_application(x, bias, out):
     out = x + ntl.sum(x, axis=1)[:, None]  # noqa: F841
     ntl.atomic_add(bias.source.data_ptr() + 1, 1.0)
@@ -130,6 +139,21 @@ def test_row_reduction_selection_preserves_fallback(backend):
             )
         )
         assert not limited.artifact.metadata["ssa_schedule"]["row_group"]["enabled"]
+
+
+@pytest.mark.parametrize("backend", ("cuda", "tilelang"))
+def test_native_row_group_requires_proof_for_dynamic_residual_shape(backend):
+    compilation = DEFAULT_COMPILER.compile(
+        replace(
+            _request(backend=backend, width=8),
+            arrangement=_residual_arrangement,
+            application=_residual_application,
+            tensors=tuple(Tensor(2, dtype="float32") for _ in range(3)),
+        )
+    )
+
+    group = compilation.artifact.metadata["ssa_schedule"]["row_group"]
+    assert not group["enabled"]
 
 
 @pytest.mark.parametrize("backend", ("triton", "cuda", "tilelang"))
