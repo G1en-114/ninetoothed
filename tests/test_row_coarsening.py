@@ -19,6 +19,10 @@ def _per_row_arrangement(x, out, width):
     return x.tile((1, width.value)), out.tile((1,)), width
 
 
+def _keepdim_arrangement(x, out, width):
+    return x.tile((1, width.value)), out.tile((1, 1)), width
+
+
 def _full_row_arrangement(x, out):
     return x.tile((1, -1)), out.tile((1, -1))
 
@@ -30,6 +34,14 @@ def _softmax(x, out, width):
 
 def _row_sum(x, out, width):
     out = ntl.sum(x, axis=1)  # noqa: F841
+
+
+def _row_sum_keepdim(x, out, width):
+    out = ntl.sum(x, axis=1)[:, None]  # noqa: F841
+
+
+def _row_abs_sum(x, out, width):
+    out = ntl.sum(ntl.where(x < 0.0, 0.0 - x, x), axis=1)  # noqa: F841
 
 
 def _dynamic_softmax(x, out):
@@ -49,6 +61,16 @@ def _cases(width):
             _row_sum,
             (Tensor(2), Tensor(1), _width(width)),
         ),
+        "row_sum_keepdim": (
+            _keepdim_arrangement,
+            _row_sum_keepdim,
+            (Tensor(2), Tensor(2), _width(width)),
+        ),
+        "row_abs_sum": (
+            _per_row_arrangement,
+            _row_abs_sum,
+            (Tensor(2), Tensor(1), _width(width)),
+        ),
     }
 
 
@@ -65,7 +87,10 @@ def _compile(arrangement, application, tensors):
     )
 
 
-@pytest.mark.parametrize("case", ("softmax", "row_sum"))
+CASES = ("softmax", "row_sum", "row_sum_keepdim", "row_abs_sum")
+
+
+@pytest.mark.parametrize("case", CASES)
 @pytest.mark.parametrize(("width", "rows"), ((8, 64), (16, 64), (32, 32), (64, 16)))
 def test_unit_row_reductions_are_coarsened(case, width, rows):
     metadata = _compile(*_cases(width)[case]).artifact.metadata
@@ -93,7 +118,7 @@ def test_ineligible_kernels_keep_their_schedule(monkeypatch):
 @pytest.mark.parametrize("device", get_available_devices())
 @pytest.mark.parametrize("dtype", (torch.float32, torch.float16))
 @pytest.mark.parametrize("rows", (1, 63, 64, 1000))
-@pytest.mark.parametrize("case", ("softmax", "row_sum"))
+@pytest.mark.parametrize("case", CASES)
 def test_coarsened_kernels_match_torch(device, dtype, rows, case):
     width = 16
     arrangement, application, tensors = _cases(width)[case]
@@ -109,6 +134,12 @@ def test_coarsened_kernels_match_torch(device, dtype, rows, case):
     if case == "softmax":
         out = torch.full_like(x, float("nan"))
         expected = torch.softmax(x.float(), dim=1).to(dtype)
+    elif case == "row_sum_keepdim":
+        out = torch.full((rows, 1), float("nan"), device=device, dtype=dtype)
+        expected = x.sum(dim=1, keepdim=True)
+    elif case == "row_abs_sum":
+        out = torch.full((rows,), float("nan"), device=device, dtype=dtype)
+        expected = x.abs().sum(dim=1)
     else:
         out = torch.full((rows,), float("nan"), device=device, dtype=dtype)
         expected = x.sum(dim=1)

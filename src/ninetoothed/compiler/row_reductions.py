@@ -117,8 +117,9 @@ class GroupReductionRows(Pass):
             elif tuple(map(str, values[output].type.shape)) not in {
                 tuple(reduction.get("value_shape", ())),
                 *(
-                    # Triton's block lowering stores per-row results directly.
-                    (tuple(reduction.get("result_shape", ())),)
+                    # Triton's block lowering stores per-row results directly,
+                    # with or without the reduced axis kept as extent one.
+                    _per_row_result_shapes(reduction)
                     if context.resolved_target.backend == Target.TRITON
                     else ()
                 ),
@@ -157,3 +158,17 @@ class GroupReductionRows(Pass):
         return replace(
             program, metadata=dict(program.metadata) | {"schedule": schedule}
         )
+
+
+def _per_row_result_shapes(reduction):
+    """Return the shapes of one reduced value per row: dropped and kept axis."""
+    shapes = {tuple(map(str, reduction.get("result_shape", ())))}
+    value_shape = tuple(map(str, reduction.get("value_shape", ())))
+    axis = reduction.get("axis")
+
+    if isinstance(axis, int) and -len(value_shape) <= axis < len(value_shape):
+        keepdim = list(value_shape)
+        keepdim[axis] = "1"
+        shapes.add(tuple(keepdim))
+
+    return shapes
