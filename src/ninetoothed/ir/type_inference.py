@@ -71,6 +71,15 @@ def _index_broadcast_shape(*shapes):
     return result
 
 
+def _fully_indexed_source(type_, subscript, index_types):
+    if not any(index.kind == "tensor" and index.shape for index in index_types):
+        return False
+
+    elements = subscript.elts if isinstance(subscript, ast.Tuple) else (subscript,)
+    rank = len(type_.attrs.get("source_shape", type_.shape))
+    return len(elements) == len(index_types) == rank
+
+
 def _subscript_type(
     type_: ssa.Type,
     slice_node: ast.AST,

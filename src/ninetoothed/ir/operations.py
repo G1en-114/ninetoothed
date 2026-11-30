@@ -80,6 +80,7 @@ def verify_operation_types(
         _binary_type,
         _bool_type,
         _cast_type,
+        _fully_indexed_source,
         _load_type,
         _math_result_type,
         _matmul_type,
@@ -234,11 +235,25 @@ def verify_operation_types(
 
         from ninetoothed.errors import LoweringError
 
+        source = operation.attrs.get("source", False)
+        index_types = ()
+
+        if operation.attrs.get("index_broadcast"):
+            index_types = tuple(value.type for value in values[1:])
+
+            if not source or not _fully_indexed_source(
+                values[0].type, subscript, index_types
+            ):
+                raise ssa.VerificationError(
+                    f"Broadcast indices must address every source axis at {location}."
+                )
+
         try:
             expected = _subscript_type(
                 values[0].type,
                 subscript,
-                source=operation.attrs.get("source", False),
+                source=source,
+                index_types=index_types,
             )
         except LoweringError as exc:
             raise ssa.VerificationError(

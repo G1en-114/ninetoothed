@@ -681,7 +681,14 @@ def _producer_targets(value, definitions, tensor_specs):
         operation = definitions.get(current)
 
         if operation is not None:
-            pending.extend(operation.operands)
+            # An explicitly indexed source can have any physical shape. Its
+            # index tensors determine the program domain, not the source.
+            if operation.opcode == "tensor.extract" and operation.attrs.get(
+                "index_broadcast"
+            ):
+                pending.extend(operation.operands[1:])
+            else:
+                pending.extend(operation.operands)
 
     return tuple(sorted(targets))
 

@@ -22,6 +22,7 @@ from ninetoothed.ir.type_inference import (
     _binary_type,
     _bool_type,
     _cast_type,
+    _fully_indexed_source,
     _load_type,
     _math_result_type,
     _matmul_type,
@@ -1116,13 +1117,22 @@ class _ApplicationSSABuilder:
         indices = self._lower_subscript_values(node.slice, operations, env)
         index_values = tuple(index.name for index in indices)
         source = isinstance(node.value, ast.Attribute) and node.value.attr == "source"
+        index_types = tuple(index.type for index in indices)
+        attrs = {"subscript": _subscript_contract(node.slice), "source": source}
+
+        if source and _fully_indexed_source(base.type, node.slice, index_types):
+            attrs["index_broadcast"] = True
+        else:
+            index_types = ()
 
         return self._emit(
             operations,
             "tensor.extract" if index_values else "tensor.view",
             operands=(base.name, *index_values),
-            attrs={"subscript": _subscript_contract(node.slice), "source": source},
-            result_type=_subscript_type(base.type, node.slice, source=source),
+            attrs=attrs,
+            result_type=_subscript_type(
+                base.type, node.slice, source=source, index_types=index_types
+            ),
         )
 
     def _lower_attribute_expr(self, node, operations, env) -> ssa.Value:

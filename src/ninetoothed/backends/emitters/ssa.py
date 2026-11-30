@@ -1524,6 +1524,11 @@ def _operation_expr(op: ssa.Operation, ctx: _EmitContext) -> str:
 
     if opcode == "tensor.extract":
         tensor = op.operands[0]
+        if op.attrs.get("index_broadcast"):
+            coords = _current_coords(_value_axes(op.results[0].name, ctx), ctx)
+            indices, mask = _broadcast_source_access(op, coords, ctx)
+            return _load_source_tensor(tensor, indices, ctx, index_mask=mask)
+
         indices = tuple(_emit_index_value(operand, ctx) for operand in op.operands[1:])
 
         if op.attrs.get("source"):
@@ -1881,6 +1886,10 @@ def _emit_element(name: str, coords: tuple[str, ...], ctx: _EmitContext) -> str:
 
     if op.opcode == "tensor.extract":
         base = op.operands[0]
+        if op.attrs.get("index_broadcast"):
+            indices, mask = _broadcast_source_access(op, coords, ctx)
+            return _load_source_tensor(base, indices, ctx, index_mask=mask)
+
         extract_indices = tuple(
             _emit_index_value(operand, ctx) for operand in op.operands[1:]
         )
@@ -2134,8 +2143,14 @@ def _reduction_input_mask(
             return _reduction_input_mask(op.operands[0], tuple(reversed(coords)), ctx)
 
         if op.opcode == "tensor.extract":
-            indices = tuple(_emit_index_value(index, ctx) for index in op.operands[1:])
             base = op.operands[0]
+            if op.attrs.get("index_broadcast"):
+                indices, mask = _broadcast_source_access(op, coords, ctx)
+                return _source_bounds_mask(
+                    ctx.tensor_infos.get(base), indices, base_mask=mask
+                )
+
+            indices = tuple(_emit_index_value(index, ctx) for index in op.operands[1:])
 
             if base not in ctx.tensor_infos:
                 return _reduction_input_mask(base, (*indices, *coords), ctx)
@@ -3106,6 +3121,11 @@ def _view_base_coords(
         return coords
 
     parts = [part.strip() for part in subscript.strip("()").split(",") if part.strip()]
+    if "..." in parts:
+        ellipsis = parts.index("...")
+        count = max(0, len(_value_axes(op.operands[0], ctx)) - parts.count(":"))
+        parts[ellipsis : ellipsis + 1] = [":"] * count
+
     base_coords: list[str] = []
     coord_index = 0
 
@@ -3118,6 +3138,8 @@ def _view_base_coords(
             base_coords.append(coords[coord_index])
 
         coord_index += 1
+
+    base_coords.extend(coords[coord_index:])
 
     if not base_coords and coords:
         base_coords.append(coords[0])
@@ -3848,7 +3870,37 @@ def _index_expr_is_vector(source_index: str, ctx: _EmitContext) -> bool:
     )
 
 
-def _load_source_tensor(name: str, indices: tuple[str, ...], ctx: _EmitContext) -> str:
+def _broadcast_source_access(op, coords, ctx):
+    result_axes = _value_axes(op.results[0].name, ctx)
+    indices = []
+    masks = []
+
+    for operand in op.operands[1:]:
+        axes = _value_axes(operand, ctx)
+        if not axes:
+            indices.append(_emit_index_value(operand, ctx))
+            continue
+
+        index_coords = _broadcast_coords(coords, result_axes, axes)
+        index = _emit_element(operand, index_coords, ctx)
+        if ctx.target.c_style_syntax and not _integer_expr(index):
+            index = ctx.target.index_cast(index)
+        indices.append(index)
+        mask = _reduction_input_mask(operand, index_coords, ctx)
+        if mask is not None:
+            masks.append(mask)
+
+    mask = " & ".join(f"({item})" for item in dict.fromkeys(masks)) or None
+    return tuple(indices), mask
+
+
+def _load_source_tensor(
+    name: str,
+    indices: tuple[str, ...],
+    ctx: _EmitContext,
+    *,
+    index_mask: str | None = None,
+) -> str:
     info = ctx.tensor_infos.get(name)
     source_index = _target_index_expr(ctx.target, _source_linear_index(info, indices))
     base_mask = (
@@ -3856,6 +3908,8 @@ def _load_source_tensor(name: str, indices: tuple[str, ...], ctx: _EmitContext) 
         if ctx.target.vector_value_semantics
         else ctx.mask_expr
     )
+    if index_mask is not None:
+        base_mask = f"({base_mask}) & ({index_mask})" if base_mask else index_mask
     mask = _source_bounds_mask(info, indices, base_mask=base_mask)
 
     return _masked_load(name, source_index, mask, info, ctx)
