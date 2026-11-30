@@ -9,6 +9,7 @@ from ninetoothed import Tensor, block_size
 from ninetoothed.backends.materializers.triton import _aot_wrapper
 from ninetoothed.compiler import load_built_artifact
 from ninetoothed.compiler.layout_runtime import build_layout_transfer_validator
+from ninetoothed.compiler.runtime import _runtime_wrapper, _verified_runtime_launch
 from ninetoothed.ir import LaunchABI, LaunchBinding
 from tests.utils import get_available_devices
 
@@ -53,6 +54,25 @@ def _metadata(**overrides):
     transfer.update(overrides)
 
     return {"layout_transfer": transfer}
+
+
+def test_structural_cache_preserves_validation_for_aliased_empty_tensor():
+    abi = _abi()
+    launch = _runtime_wrapper(
+        lambda *_: pytest.fail("empty tensors should skip the kernel"),
+        abi,
+        validate_bindings=build_layout_transfer_validator(_metadata(), abi),
+    )
+    kernel = _verified_runtime_launch(launch, abi=abi)
+    first = torch.empty((0, 0))
+    second = torch.empty_like(first)
+
+    assert kernel(first, second) is second
+    with pytest.raises(ValueError, match="non-overlapping"):
+        kernel(first, first)
+
+    with pytest.raises(TypeError, match="Expected at most 2 arguments"):
+        kernel(first, second, second)
 
 
 def test_layout_transfer_runtime_contract_and_aot_wiring():

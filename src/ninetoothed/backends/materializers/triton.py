@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import types
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -46,6 +47,10 @@ _TRITON_LOADER_PATTERN = re.compile(
 )
 
 
+class _RowProgramDomainMismatch(ValueError):
+    """A launch requires a different row reduction schedule."""
+
+
 class TritonMaterializer(Materializer):
     target = Target.TRITON
 
@@ -55,7 +60,10 @@ class TritonMaterializer(Materializer):
         return _materialize(compilation)
 
     def aot_build(self, compilation, *, output_dir: str | Path):
-        return _aot_materialize(compilation, output_dir=output_dir)
+        return _aot_materialize(
+            getattr(compilation, "uncoarsened", None) or compilation,
+            output_dir=output_dir,
+        )
 
     def load_built_artifact(self, built: BuiltArtifact):
         if built.binary_path is None and built.abi.get("named_layout") is not None:
@@ -79,6 +87,7 @@ class TritonMaterializer(Materializer):
                 _runtime_wrapper(
                     getattr(module, built.source.entrypoint),
                     _launch_abi_from_dict(built.abi),
+                    flatten_tensors=False,
                     specs=_runtime_specs(built.source),
                 )
             )
@@ -184,6 +193,7 @@ def _materialize(compilation):
             _runtime_wrapper(
                 launch,
                 compilation.launch_abi,
+                flatten_tensors=False,
                 specs=compilation.kernel.tensors,
                 device_types=runtime_device_types(compilation),
                 prepare_invocation=_triton_prepare_invocation(launch, kernel),
@@ -205,6 +215,27 @@ def _materialize(compilation):
             compilation,
             validate_bindings,
         )
+
+    uncoarsened = getattr(compilation, "uncoarsened", None)
+
+    if uncoarsened is not None:
+        coarsened_launch = handle._launch
+        fallback = None
+        fallback_lock = threading.Lock()
+
+        def launch_with_fallback(*args, **kwargs):
+            nonlocal fallback
+
+            try:
+                return coarsened_launch(*args, **kwargs)
+            except _RowProgramDomainMismatch:
+                with fallback_lock:
+                    if fallback is None:
+                        fallback = _materialize(uncoarsened)
+
+                return fallback(*args, **kwargs)
+
+        handle._launch = launch_with_fallback
 
     return handle
 
@@ -231,6 +262,8 @@ def _candidate_launch(compilation, launch, kernel, candidate, validate_bindings)
     return _runtime_wrapper(
         function,
         compilation.launch_abi,
+        # Triton consumes storage pointers and the ABI supplies the strides.
+        flatten_tensors=False,
         specs=compilation.kernel.tensors,
         device_types=runtime_device_types(compilation),
         binding_overrides=meta_values,
@@ -255,8 +288,6 @@ class _CapturingKernel:
     __slots__ = ("_kernel", "_local")
 
     def __init__(self, kernel):
-        import threading
-
         self._kernel = kernel
         self._local = threading.local()
 
@@ -873,14 +904,30 @@ def _runtime_vector_validator(compilation):
 
     from ninetoothed.compiler.runtime import _binding_value
 
+    row_sources = (
+        tuple(
+            spec.name
+            for spec in compilation.kernel.tensors
+            if spec.attrs.get("source_ndim", spec.ndim)
+        )
+        if getattr(compilation, "uncoarsened", None) is not None
+        else ()
+    )
     last_values = None
 
     def validate(public):
         nonlocal last_values
         values = tuple(_binding_value(binding, public) for _symbol, binding in symbols)
+        rows = tuple(public[name].shape[0] for name in row_sources)
+        validation_key = (values, rows)
 
-        if values == last_values:
+        if validation_key == last_values:
             return
+
+        # Coarsening must preserve the original flat program order. Equal
+        # tile counts can otherwise hide different physical row counts.
+        if rows and rows.count(rows[0]) != len(rows):
+            raise _RowProgramDomainMismatch("Triton row-coarsening row counts differ.")
 
         substitutions = {
             symbol: value for (symbol, _binding), value in zip(symbols, values)
@@ -915,12 +962,12 @@ def _runtime_vector_validator(compilation):
                 expected_total *= resolve(expression)
 
             if actual_total != expected_total:
-                raise ValueError(
+                raise _RowProgramDomainMismatch(
                     "Triton row-vector reduction operand and output program "
                     "domains do not match; separate kernels are required."
                 )
 
-        last_values = values
+        last_values = validation_key
 
     return validate
 

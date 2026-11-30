@@ -61,6 +61,13 @@ def coarsen_row_reductions(compiler, request, compilation):
     if not _uniformly_coarsened(module, rows):
         return None
 
+    if any(
+        op.opcode == "shape.dim" and not op.attrs.get("source", False)
+        for op in module.program.blocks[0].operations
+    ):
+        # The application observes the logical tile shape.
+        return None
+
     passes = default_spec(compilation.target.backend.value).passes
     insertion = passes.index("ssa.select_schedule") + 1
     pipeline = (*passes[:insertion], GROUP_PASS, *passes[insertion:])
@@ -78,6 +85,7 @@ def coarsen_row_reductions(compiler, request, compilation):
 
     return replace(
         coarsened,
+        uncoarsened=compilation,
         artifact=replace(
             coarsened.artifact,
             metadata=dict(metadata) | {"row_coarsening": {"rows": rows}},
@@ -94,6 +102,7 @@ def coarsening_rows(request, compilation):
         request.frontend is not None
         or request.arrangement is None
         or request.application is None
+        or request.caller != "torch"
         or request.pipeline is not None
         or compilation.target.backend != Target.TRITON
     ):

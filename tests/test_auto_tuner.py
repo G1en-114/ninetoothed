@@ -6,9 +6,7 @@ import pytest
 import torch
 
 from ninetoothed.auto_tuner import (
-    REFINE_ROUNDS,
     REFINE_ROUNDS_VARIABLE,
-    REFINE_TOLERANCE,
     AutoTuner,
     _default_benchmark,
 )
@@ -18,7 +16,8 @@ from tests.utils import get_available_devices
 @pytest.mark.parametrize("_", get_available_devices())
 @pytest.mark.parametrize("kwargs", ({"a": 2, "b": 4}, {"a": 2, "b": 4, "c": 6, "d": 8}))
 @pytest.mark.parametrize("args", ((1,), (1, 3, 5)))
-def test_auto_tuner(args, kwargs, _):
+def test_auto_tuner(args, kwargs, _, monkeypatch):
+    monkeypatch.delenv(REFINE_ROUNDS_VARIABLE, raising=False)
     benchmark_calls = []
 
     def benchmark(function, candidate_args, candidate_kwargs):
@@ -41,12 +40,7 @@ def test_auto_tuner(args, kwargs, _):
     assert not auto_tuner._cache_path.exists()
 
     auto_tuner(*args, **kwargs)
-    foo, bar = _foo_delay(*args, **kwargs), _bar_delay(*args, **kwargs)
     expected_calls = [_foo, _bar]
-
-    if max(foo, bar) <= min(foo, bar) * (1 + REFINE_TOLERANCE):
-        expected_calls += [_foo, _bar] * REFINE_ROUNDS
-
     assert benchmark_calls == expected_calls
 
     cache_hit_benchmarks = []
@@ -128,7 +122,7 @@ def _noisy_benchmark(first_round, later_rounds, calls):
 
 
 def test_auto_tuner_remeasures_near_best_candidates(monkeypatch):
-    monkeypatch.delenv(REFINE_ROUNDS_VARIABLE, raising=False)
+    monkeypatch.setenv(REFINE_ROUNDS_VARIABLE, "3")
     calls = []
     benchmark = _noisy_benchmark(
         {_foo: 1.00, _bar: 1.05, _baz: 5.0},
@@ -147,7 +141,7 @@ def test_auto_tuner_remeasures_near_best_candidates(monkeypatch):
 
     # The far slower candidate is not timed again.
     assert calls.count(_baz) == 1
-    assert calls[3:] == [_foo, _bar] * REFINE_ROUNDS
+    assert calls[3:] == [_bar, _foo, _foo, _bar, _bar, _foo]
     assert tuner._best_func[tuner._make_arg_key((1,), {})] is _bar
 
     cached = AutoTuner(
@@ -189,6 +183,58 @@ def test_auto_tuner_refinement_can_be_disabled(monkeypatch):
 
     assert calls == [_foo, _bar]
     assert tuner._best_func[tuner._make_arg_key((1,), {})] is _foo
+
+
+def test_auto_tuner_selection_cache_tracks_refinement_policy(monkeypatch):
+    calls = []
+    benchmark = _noisy_benchmark(
+        {_foo: 1.00, _bar: 1.05},
+        {_foo: (1.20, 1.21, 1.19), _bar: (1.04, 1.06, 1.05)},
+        calls,
+    )
+    kwargs = {
+        "cache_namespace": f"policy_{uuid.uuid4().hex}",
+        "benchmark": benchmark,
+    }
+    monkeypatch.setenv(REFINE_ROUNDS_VARIABLE, "0")
+    baseline = AutoTuner((_foo, _bar), ("foo", "bar"), **kwargs)
+    baseline(1)
+    calls.clear()
+
+    monkeypatch.setenv(REFINE_ROUNDS_VARIABLE, "3")
+    refined = AutoTuner((_foo, _bar), ("foo", "bar"), **kwargs)
+    refined(1)
+
+    assert baseline._cache_path != refined._cache_path
+    assert calls.count(_foo) == 4
+    key = refined.argument_key((1,))
+    assert baseline._best_func[key] is _foo
+    assert refined._best_func[key] is _bar
+
+
+@pytest.mark.parametrize("failed_duration", (None, float("nan"), -1.0))
+def test_auto_tuner_drops_candidate_that_fails_refinement(monkeypatch, failed_duration):
+    monkeypatch.setenv(REFINE_ROUNDS_VARIABLE, "1")
+    calls = []
+
+    def benchmark(function, *_args):
+        calls.append(function)
+        if function is _bar:
+            return 1.05
+        if calls.count(_foo) == 1:
+            return 1.00
+        if failed_duration is None:
+            raise RuntimeError("Launch failed during refinement.")
+        return failed_duration
+
+    tuner = AutoTuner(
+        (_foo, _bar),
+        ("first", "second"),
+        benchmark=benchmark,
+        cache_namespace=f"refinement_failure_{uuid.uuid4().hex}",
+    )
+    tuner(1)
+    assert tuner._best_func[tuner.argument_key((1,))] is _bar
 
 
 def _runtime_tensor():

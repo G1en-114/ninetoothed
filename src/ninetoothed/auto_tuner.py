@@ -31,6 +31,7 @@ class AutoTuner:
             raise ValueError("AutoTuner requires one key for every candidate.")
 
         self._benchmark = _default_benchmark if benchmark is None else benchmark
+        self._refine_rounds = _refine_rounds()
         self._validator = validator
         self._lock = threading.Lock()
         self._key_ids = tuple(_candidate_id(key) for key in self._keys)
@@ -41,6 +42,9 @@ class AutoTuner:
                 "schema": 3,
                 "namespace": namespace,
                 "candidate_ids": self._key_ids,
+                "refine_rounds": self._refine_rounds,
+                "refine_tolerance": REFINE_TOLERANCE,
+                "tie_tolerance": TIE_TOLERANCE,
             }
         )
         self._cache_dir.mkdir(parents=True, exist_ok=True)
@@ -62,7 +66,7 @@ class AutoTuner:
             best_func = self._best_func.get(arg_key)
 
             if best_func is None:
-                timings = self._get_timings(args, kwargs)
+                timings = self._get_timings(arg_key, args, kwargs)
 
                 if all(math.isinf(timing) for timing in timings):
                     raise RuntimeError(self._all_candidates_failed_message(arg_key))
@@ -80,9 +84,7 @@ class AutoTuner:
         """Return the shared shape/stride/dtype/device signature."""
         return AutoTuner._make_arg_key(args, {} if kwargs is None else kwargs)
 
-    def _get_timings(self, args, kwargs):
-        arg_key = type(self)._make_arg_key(args, kwargs)
-
+    def _get_timings(self, arg_key, args, kwargs):
         update_lock = self._cache_path.with_suffix(".update")
 
         with cache_lock(update_lock):
@@ -97,7 +99,9 @@ class AutoTuner:
 
                 del self._selection_timings[arg_key]
 
-            timings = [self._get_timing(func, args, kwargs) for func in self._funcs]
+            timings = [
+                self._get_timing(func, arg_key, args, kwargs) for func in self._funcs
+            ]
             timings = self._refine_timings(timings, args, kwargs)
             self._selection_timings[arg_key] = timings
             write_manifest(
@@ -116,10 +120,9 @@ class AutoTuner:
         interleaved rounds, so slow drift affects them alike, and compared by
         their median.
         """
-        rounds = _refine_rounds()
         finite = [timing for timing in timings if not math.isinf(timing)]
 
-        if rounds < 1 or not finite:
+        if self._refine_rounds == 0 or not finite:
             return timings
 
         limit = min(finite) * (1 + REFINE_TOLERANCE)
@@ -129,27 +132,46 @@ class AutoTuner:
             return timings
 
         samples = {i: [timings[i]] for i in contenders}
+        failures = {}
 
-        for _ in range(rounds):
-            for i in contenders:
+        for round_index in range(self._refine_rounds):
+            order = reversed(contenders) if round_index % 2 == 0 else contenders
+            for i in order:
+                if i in failures:
+                    continue
+
                 try:
-                    samples[i].append(self._benchmark(self._funcs[i], args, kwargs))
-                except Exception:  # noqa: BLE001 - keep the measurements so far
-                    pass
+                    samples[i].append(
+                        self._benchmark_candidate(self._funcs[i], args, kwargs)
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    failures[i] = f"{type(exc).__name__}: {exc}"
 
         refined = list(timings)
 
         for i, values in samples.items():
-            refined[i] = statistics.median(values)
+            refined[i] = float("inf") if i in failures else statistics.median(values)
+
+        if all(math.isinf(timing) for timing in refined):
+            details = "; ".join(
+                f"{self._key_ids[i]}: {reason}" for i, reason in failures.items()
+            )
+            raise RuntimeError(f"All auto-tuning candidates failed: {details}")
 
         return refined
 
-    def _get_timing(self, func, args, kwargs):
+    def _benchmark_candidate(self, func, args, kwargs):
+        timing = self._benchmark(func, args, kwargs)
+
+        if not math.isfinite(timing) or timing <= 0:
+            raise ValueError(f"Invalid benchmark duration: {timing!r}.")
+
+        return timing
+
+    def _get_timing(self, func, arg_key, args, kwargs):
         func_key = self._func_to_key[func]
 
         data = self._candidate_timings[func_key]
-
-        arg_key = type(self)._make_arg_key(args, kwargs)
 
         if arg_key in data and not math.isinf(data[arg_key]):
             return data[arg_key]
@@ -172,7 +194,7 @@ class AutoTuner:
             failure = None
 
             try:
-                timing = self._benchmark(func, args, kwargs)
+                timing = self._benchmark_candidate(func, args, kwargs)
             except Exception as exc:  # noqa: BLE001
                 timing = float("inf")
                 failure = f"{type(exc).__name__}: {exc}"
@@ -249,13 +271,12 @@ _AUTO_TUNING_CACHE_DIR = CACHE_DIR / "auto_tuning"
 
 #: Relative distance from the best first-round timing that is re-measured.
 REFINE_TOLERANCE = 0.1
-#: Extra interleaved rounds for near-best candidates; 0 disables refinement.
-REFINE_ROUNDS = 3
+#: Extra interleaved rounds are opt-in to avoid increasing first-call latency.
+REFINE_ROUNDS = 0
 REFINE_ROUNDS_VARIABLE = "NINETOOTHED_AUTOTUNE_REFINE_ROUNDS"
 
 
-#: Candidates this close to the best are ties, resolved by candidate order so
-#: measurement noise cannot flip the choice between runs.
+#: Candidates this close to the best are ties, resolved by candidate order.
 TIE_TOLERANCE = 0.02
 
 

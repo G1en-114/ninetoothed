@@ -54,6 +54,10 @@ def _row_abs_sum(x, out, width):
     out = ntl.sum(ntl.where(x < 0.0, 0.0 - x, x), axis=1)  # noqa: F841
 
 
+def _sum_with_tile_height(x, out, width):
+    out = ntl.sum(x, axis=1) + x.shape[0]  # noqa: F841
+
+
 def _dynamic_softmax(x, out):
     numerator = ntl.exp(x - ntl.max(x, axis=1)[:, None])
     out = numerator / ntl.sum(numerator, axis=1)[:, None]  # noqa: F841
@@ -123,6 +127,39 @@ def test_ineligible_kernels_keep_their_schedule(monkeypatch):
     disabled = _compile(*_cases(16)["softmax"])
     assert "row_coarsening" not in disabled.artifact.metadata
     assert disabled.artifact.metadata["program_mode"]["vector"]
+
+
+@pytest.mark.parametrize("device", get_available_devices())
+def test_coarsening_preserves_observable_tile_height(device):
+    tensors = (Tensor(2), Tensor(1), _width(16))
+    compilation = _compile(_per_row_arrangement, _sum_with_tile_height, tensors)
+    assert "row_coarsening" not in compilation.artifact.metadata
+
+    x = torch.ones((65, 16), device=device)
+    out = torch.empty_like(x[:, 0])
+    DEFAULT_COMPILER.materialize(compilation)(x, out, 16)
+    torch.testing.assert_close(out, x.sum(dim=1) + 1)
+
+
+@pytest.mark.parametrize("device", get_available_devices())
+@pytest.mark.parametrize("rows", (64, 65))
+def test_coarsening_preserves_flat_program_order(device, rows):
+    compilation = _compile(*_cases(16)["row_sum"])
+    assert compilation.artifact.metadata["row_coarsening"] == {"rows": 64}
+    kernel = DEFAULT_COMPILER.materialize(compilation)
+
+    x = torch.arange(rows * 32, device=device, dtype=torch.float32).reshape(rows, 32)
+    out = torch.full((rows * 2,), float("nan"), device=device)
+    kernel(x, out, 16)
+    torch.testing.assert_close(out, x.reshape(-1, 16).sum(dim=1))
+
+    x = x[:, :16]
+    with pytest.raises(ValueError, match="domains do not match"):
+        kernel(x, out[: rows - 1], 16)
+
+    out = out[:rows]
+    kernel(x, out, 16)
+    torch.testing.assert_close(out, x.sum(dim=1))
 
 
 def _target(**settings):

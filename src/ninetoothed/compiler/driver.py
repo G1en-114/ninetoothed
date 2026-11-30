@@ -61,6 +61,7 @@ class Compilation:
     launch_plan: LaunchPlan
     pass_trace: tuple[str, ...]
     target: TargetContext | None = None
+    uncoarsened: "Compilation | None" = None
 
     def __post_init__(self) -> None:
         if self.target is None:

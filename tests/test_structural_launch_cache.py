@@ -78,10 +78,18 @@ def test_fresh_outputs_reuse_preparation(device, counted_prepare):
 
 
 @pytest.mark.parametrize("device", get_available_devices())
-def test_offset_views_reuse_preparation(device, counted_prepare):
+def test_offset_views_reuse_preparation(device, counted_prepare, monkeypatch):
     kernel = _make_kernel()
     storage = torch.randn(64, 1024, device=device)
     other = torch.randn(64, 1024, device=device)
+    views = []
+    as_strided = torch.Tensor.as_strided
+
+    def count_view(tensor, *args, **kwargs):
+        views.append(tensor.data_ptr())
+        return as_strided(tensor, *args, **kwargs)
+
+    monkeypatch.setattr(torch.Tensor, "as_strided", count_view)
 
     kernel(storage[0], other[0], torch.empty(1024, device=device))
     warm = counted_prepare["calls"]
@@ -99,6 +107,7 @@ def test_offset_views_reuse_preparation(device, counted_prepare):
         torch.testing.assert_close(out, x + y)
 
     assert counted_prepare["calls"] == warm
+    assert views == []
 
 
 @pytest.mark.parametrize("device", get_available_devices())
@@ -136,6 +145,18 @@ def test_aliasing_is_part_of_the_structure(device):
     out = torch.empty_like(x)
     kernel(x, y, out)
     torch.testing.assert_close(out, x + y)
+
+
+@pytest.mark.parametrize("device", get_available_devices())
+def test_identical_tensor_and_overlapping_views_use_different_plans(device):
+    kernel = _make_kernel()
+    storage = torch.arange(4097, device=device, dtype=torch.float32)
+    first, second = storage[:-1], storage[1:]
+
+    kernel(first, first, torch.empty_like(first))
+    out = torch.empty_like(first)
+    kernel(first, second, out)
+    torch.testing.assert_close(out, first + second)
 
 
 @pytest.mark.parametrize("device", get_available_devices())

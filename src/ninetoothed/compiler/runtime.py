@@ -20,6 +20,7 @@ from ninetoothed.compiler.cache import (
     write_manifest,
     write_source,
 )
+from ninetoothed.compiler.layout_runtime import memory_spans_overlap
 from ninetoothed.dtype import normalize_dtype
 from ninetoothed.ir import LaunchABI, LaunchBinding, ir_to_dict
 from ninetoothed.ir.frozen import freeze
@@ -938,17 +939,17 @@ def _structural_call_key(abi, scalar_sources, args, kwargs):
     """
     names = abi.public_args
     positional = len(args)
+    if positional > len(names):
+        return None
+
     parts = [positional]
     spans = []
+    tensors = []
 
-    for index, value in enumerate((*args, *kwargs.values()) if kwargs else args):
-        name = names[index] if index < positional else None
+    for name, value in (*zip(names, args), *kwargs.items()):
         stride = getattr(value, "stride", None)
 
         if callable(stride) and hasattr(value, "dtype") and hasattr(value, "shape"):
-            if name is None:
-                name = tuple(kwargs)[index - positional]
-
             if name in scalar_sources:
                 return None
 
@@ -965,13 +966,11 @@ def _structural_call_key(abi, scalar_sources, args, kwargs):
                         device, shape, strides, value.data_ptr(), value.element_size()
                     )
                 )
+                tensors.append(value)
             except (AttributeError, RuntimeError, TypeError):
                 return None
 
             continue
-
-        if name is None:
-            name = tuple(kwargs)[index - positional]
 
         if not _is_cacheable_runtime_literal(value):
             return None
@@ -982,10 +981,11 @@ def _structural_call_key(abi, scalar_sources, args, kwargs):
         return (*parts, ())
 
     overlaps = tuple(
-        (first, second)
+        (first, second, tensors[first] is tensors[second])
         for first in range(len(spans))
         for second in range(first + 1, len(spans))
-        if _structural_spans_overlap(spans[first], spans[second])
+        if tensors[first] is tensors[second]
+        or memory_spans_overlap(spans[first], spans[second])
     )
 
     return (*parts, overlaps)
@@ -1014,17 +1014,6 @@ def _structural_memory_span(device, shape, strides, data_ptr, element_size):
         data_ptr + lower * element_size,
         data_ptr + (upper + 1) * element_size,
     )
-
-
-def _structural_spans_overlap(first, second):
-    """Apply ``layout_runtime.memory_spans_overlap``'s conservative test."""
-    if first[0] is not None and second[0] is not None and first[0] != second[0]:
-        return False
-
-    if first[1] == first[2] or second[1] == second[2]:
-        return False
-
-    return first[1] < second[2] and second[1] < first[2]
 
 
 def _structural_template(prepared):
@@ -1296,6 +1285,7 @@ def _runtime_wrapper(
     abi: LaunchABI,
     *,
     low_level: bool = True,
+    flatten_tensors: bool = True,
     specs=(),
     device_types=("cuda",),
     binding_overrides=None,
@@ -1303,6 +1293,7 @@ def _runtime_wrapper(
     validate_bindings=None,
 ):
     overrides = dict(binding_overrides or {})
+    flatten_tensors = low_level and flatten_tensors
 
     def prepare(args, kwargs, *, public=None):
         if public is None:
@@ -1335,10 +1326,10 @@ def _runtime_wrapper(
             bindings,
             values,
             bound_public,
-            flatten_tensors=low_level,
+            flatten_tensors=flatten_tensors,
         )
         resolved = (
-            binding_plan.resolve(flatten_tensors=low_level)
+            binding_plan.resolve(flatten_tensors=flatten_tensors)
             if binding_plan is not None
             else None
         )
@@ -1390,7 +1381,7 @@ def _runtime_wrapper(
             ((), ())
             if static_invocation
             else (
-                prepared.binding_plan.resolve(flatten_tensors=low_level)
+                prepared.binding_plan.resolve(flatten_tensors=flatten_tensors)
                 if prepared.binding_plan is not None
                 else None
             )
@@ -1434,7 +1425,7 @@ def _runtime_wrapper(
             scalar_mode="value",
         )
 
-        if low_level:
+        if flatten_tensors:
             values, flattened = _flatten_ffi_tensor_args(abi.kernel_args, values)
             keepalive.extend(flattened)
 
