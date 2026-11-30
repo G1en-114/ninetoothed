@@ -255,11 +255,19 @@ def _rejection(
                 outer_sizes.add(validated_domains)
                 continue
 
-            # Another symbolic domain of the same rank is equated with the
-            # validated ones dimension by dimension at launch (see
-            # ``_per_dimension_constraints``); a mismatch falls back to the
-            # uncoarsened kernel.
-            if any(len(domain) == len(rendered) for domain in validated_domains):
+            # Under launch-checked row coarsening, ``_per_dimension_constraints``
+            # equates every symbolic domain of the reference's rank with the
+            # reference dimension by dimension at launch, and a mismatch falls
+            # back to the uncoarsened kernel.  That proves this domain equal
+            # to the reference, so it is legal when the reference is validated.
+            reference = _reference_domain(program, context)
+
+            if (
+                group.get("launch_checked_sizes")
+                and reference is not None
+                and len(reference) == len(rendered)
+                and _canonical_domain(reference) in validated_domains
+            ):
                 outer_sizes.add(validated_domains)
                 continue
 
@@ -285,24 +293,11 @@ def _per_dimension_constraints(program, context):
     Block programs decompose the program id with each tensor's own outer
     shape, so equal products are not enough: ``(2, 50)`` and ``(100, 1)``
     would map one program to different tiles.  Static domains were already
-    compared exactly; each symbolic same-rank domain is paired with the
-    first one, one ``((a,), (b,))`` constraint per differing dimension, for
-    the launch-time validator.
+    compared exactly; each symbolic domain of the reference's rank is paired
+    with the reference (the first symbolic domain), one ``((a,), (b,))``
+    constraint per differing dimension, for the launch-time validator.
     """
-    tensors = {tensor.name: tensor for tensor in context.tensors}
-    domains = []
-
-    for value in program.inputs:
-        tensor = tensors.get(value.name)
-
-        if value.type.kind != "tensor" or tensor is None or tensor.layout is None:
-            continue
-
-        rendered = tuple(axis.render() for axis in tensor.layout.view_shape)
-
-        if _static_shape(rendered) is None:
-            domains.append(rendered)
-
+    domains = _symbolic_domains(program, context)
     constraints = []
 
     for reference in domains[:1]:
@@ -317,6 +312,31 @@ def _per_dimension_constraints(program, context):
             )
 
     return tuple(constraints)
+
+
+def _reference_domain(program, context):
+    """Return the domain ``_per_dimension_constraints`` compares others with."""
+    domains = _symbolic_domains(program, context)
+
+    return domains[0] if domains else None
+
+
+def _symbolic_domains(program, context):
+    tensors = {tensor.name: tensor for tensor in context.tensors}
+    domains = []
+
+    for value in program.inputs:
+        tensor = tensors.get(value.name)
+
+        if value.type.kind != "tensor" or tensor is None or tensor.layout is None:
+            continue
+
+        rendered = tuple(axis.render() for axis in tensor.layout.view_shape)
+
+        if _static_shape(rendered) is None:
+            domains.append(rendered)
+
+    return domains
 
 
 def _canonical_domain(shape):

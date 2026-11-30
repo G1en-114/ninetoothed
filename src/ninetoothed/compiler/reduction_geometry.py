@@ -16,18 +16,41 @@ def reduction_inputs_share_domain(
 
     Every tensor's domain is written with its own size symbols, so ``x`` and
     ``residual`` tiled alike never compare equal.  When ``size_constraints``
-    is a list, tensors arranged by a plain ``tile`` and of the same source
-    rank are compared under the first such tensor's size symbols, and the
-    ``((size,), (reference,))`` equalities that makes the proof rely on are
-    appended to it for a launch-time validator to check.
+    is a list, a plain-tiled reduction input is compared under the size
+    symbols of the first such input the proof reaches, and the
+    ``((size,), (reference,))`` equalities that this relies on are appended
+    to it.  Only a caller that checks them at every launch, with a fallback
+    for launches that violate them, may pass the list; tensors the proof
+    never reaches, such as the outputs, are left out.
     """
     inputs = {tensor.name: tensor for tensor in tensors}
     producers = {value.name: op for op in operations for value in op.results}
-    renamings = (
-        _size_renamings(tensors, value_types, size_constraints)
-        if size_constraints is not None
-        else {}
+    sizes = (
+        _renameable_sizes(tensors, value_types) if size_constraints is not None else {}
     )
+    reference = []
+    assumed = []
+
+    def rename(name, text):
+        if name not in sizes:
+            return text
+
+        if not reference:
+            reference.append(sizes[name])
+
+        mapping = {
+            size: expected
+            for size, expected in zip(sizes[name], reference[0])
+            if size != expected
+        }
+
+        if len(sizes[name]) != len(reference[0]) or not mapping:
+            return text
+
+        assumed.extend(((size,), (expected,)) for size, expected in mapping.items())
+        pattern = re.compile(r"\b(" + "|".join(map(re.escape, mapping)) + r")\b")
+
+        return pattern.sub(lambda match: mapping[match.group(1)], text)
 
     @cache
     def domains(name):
@@ -60,13 +83,14 @@ def reduction_inputs_share_domain(
             ):
                 return None
 
-            rename = renamings.get(name, lambda text: text)
-
             return frozenset(
                 {
                     (
-                        tuple(rename(dim.render()) for dim in layout.application_shape),
-                        rename(layout.value_accesses[0].predicate.render()),
+                        tuple(
+                            rename(name, dim.render())
+                            for dim in layout.application_shape
+                        ),
+                        rename(name, layout.value_accesses[0].predicate.render()),
                     )
                 }
             )
@@ -119,47 +143,33 @@ def reduction_inputs_share_domain(
 
         return result if len(result) <= 1 else None
 
-    return all(
+    shared = all(
         domains(op.operands[0]) is not None
         for op in operations
         if op.opcode.startswith("reduce.")
     )
 
+    if shared and size_constraints is not None:
+        size_constraints.extend(dict.fromkeys(assumed))
 
-def _size_renamings(tensors, value_types, size_constraints):
-    """Rename plain-tiled tensors' size symbols to the first one's, recording why."""
-    reference = None
-    renamings = {}
+    return shared
+
+
+def _renameable_sizes(tensors, value_types):
+    """Return the source size symbols of every plain-tiled tensor."""
+    sizes = {}
 
     for tensor in tensors:
         type_ = value_types.get(tensor.name)
         attrs = {**(type_.attrs if type_ is not None else {}), **tensor.attrs}
-        sizes = tuple(map(str, attrs.get("source_shape", ())))
+        shape = tuple(map(str, attrs.get("source_shape", ())))
 
         if (
-            tuple(attrs.get("layout_operations") or ()) != ("tile",)
-            or attrs.get("custom_tiling", True)
-            or not sizes
-            or not all(re.fullmatch(r"[A-Za-z_]\w*", size) for size in sizes)
+            tuple(attrs.get("layout_operations") or ()) == ("tile",)
+            and not attrs.get("custom_tiling", True)
+            and shape
+            and all(re.fullmatch(r"[A-Za-z_]\w*", size) for size in shape)
         ):
-            continue
+            sizes[tensor.name] = shape
 
-        if reference is None:
-            reference = sizes
-            continue
-
-        if len(sizes) != len(reference) or sizes == reference:
-            continue
-
-        mapping = dict(zip(sizes, reference))
-        pattern = re.compile(r"\b(" + "|".join(map(re.escape, mapping)) + r")\b")
-        renamings[tensor.name] = lambda text, mapping=mapping, pattern=pattern: (
-            pattern.sub(lambda match: mapping[match.group(1)], text)
-        )
-        size_constraints.extend(
-            ((size,), (expected,))
-            for size, expected in mapping.items()
-            if size != expected
-        )
-
-    return renamings
+    return sizes

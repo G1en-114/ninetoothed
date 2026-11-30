@@ -73,7 +73,15 @@ def coarsen_row_reductions(compiler, request, compilation):
     pipeline = (*passes[:insertion], GROUP_PASS, *passes[insertion:])
 
     try:
-        coarsened = _compile_kernel(replace(request, pipeline=pipeline), module=module)
+        pass_options = dict(request.pass_options or {})
+        pass_options[GROUP_PASS] = dict(pass_options.get(GROUP_PASS, {})) | {
+            # The coarsened launch checks these and falls back when they fail.
+            "launch_checked_sizes": True
+        }
+        coarsened = _compile_kernel(
+            replace(request, pipeline=pipeline, pass_options=pass_options),
+            module=module,
+        )
     except Exception:  # noqa: BLE001 - keep the proven original schedule
         return None
 

@@ -24,8 +24,19 @@ class GroupReductionRows(Pass):
     def run(self, program, context):
         options = dict(context.pass_options.get(self.name, {}))
 
-        if options.keys() - {"rows"}:
-            raise ValueError("Row grouping only accepts a physical row count.")
+        if options.keys() - {"rows", "launch_checked_sizes"}:
+            raise ValueError(
+                "Row grouping only accepts a physical row count and "
+                "`launch_checked_sizes`."
+            )
+
+        # Equating different tensors' size symbols is only sound for a caller
+        # that checks the equalities at every launch and falls back when they
+        # fail; automatic Triton row coarsening opts in, nothing else does.
+        launch_checked_sizes = (
+            options.pop("launch_checked_sizes", False) is True
+            and context.resolved_target.backend == Target.TRITON
+        )
 
         schedule = dict(program.metadata.get("schedule", {}))
         reduction = schedule.get("reduction", {})
@@ -33,7 +44,7 @@ class GroupReductionRows(Pass):
         operations = program.blocks[0].operations
         stores = tuple(op for op in operations if op.opcode == "mem.store")
         reason = None
-        size_constraints = []
+        size_constraints = [] if launch_checked_sizes else None
 
         if not (
             reduction.get("mode") == "row-vector"
@@ -142,11 +153,14 @@ class GroupReductionRows(Pass):
             "reason": reason or "independent arranged reduction rows",
         }
 
-        if reason is None and size_constraints:
-            # Checked at every launch with the other row-group constraints.
-            schedule["row_group"]["program_constraints"] = tuple(
-                dict.fromkeys(size_constraints)
-            )
+        if reason is None and launch_checked_sizes:
+            schedule["row_group"]["launch_checked_sizes"] = True
+
+            if size_constraints:
+                # Checked at every launch with the other row-group constraints.
+                schedule["row_group"]["program_constraints"] = tuple(
+                    dict.fromkeys(size_constraints)
+                )
         group = schedule["row_group"]
 
         if group["enabled"]:
