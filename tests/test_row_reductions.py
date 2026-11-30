@@ -156,6 +156,21 @@ def test_native_row_group_requires_proof_for_dynamic_residual_shape(backend):
     assert not group["enabled"]
 
 
+@pytest.mark.parametrize("caller", ("torch", "cuda"))
+def test_explicit_pipeline_cannot_claim_launch_checked_sizes(caller):
+    request = replace(
+        _request(width=8),
+        caller=caller,
+        arrangement=_residual_arrangement,
+        application=_residual_application,
+        tensors=tuple(Tensor(2, dtype="float32") for _ in range(3)),
+        pass_options={PASS: {"launch_checked_sizes": True}},
+    )
+
+    with pytest.raises(ValueError, match="(launch_checked_sizes|Row grouping)"):
+        DEFAULT_COMPILER.compile(request)
+
+
 @pytest.mark.parametrize("backend", ("triton", "cuda", "tilelang"))
 @pytest.mark.parametrize("device", get_available_devices())
 def test_row_reduction_runtime(device, backend):
