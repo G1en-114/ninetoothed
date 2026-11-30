@@ -1,6 +1,8 @@
 """Backend-neutral grouping of already arranged independent reduction rows."""
 
 from collections.abc import Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import replace
 
 from ninetoothed.backends.core import Target
@@ -12,16 +14,29 @@ from ninetoothed.compiler.reduction_geometry import reduction_inputs_share_domai
 #: checks the equalities and falls back when they fail.  Automatic row
 #: coarsening sets it on its own compile; public requests may not.
 LAUNCH_CHECKED_SIZES = "launch_checked_sizes"
+_CHECKED_COARSENING_COMPILE = ContextVar("checked_coarsening_compile", default=False)
+_INTERNAL_OPTION_ERROR = (
+    f"`{LAUNCH_CHECKED_SIZES}` is internal to automatic row coarsening "
+    "and cannot be requested."
+)
+
+
+@contextmanager
+def _checked_coarsening_compile():
+    """Allow the checked proof during compilation with an uncoarsened fallback."""
+    token = _CHECKED_COARSENING_COMPILE.set(True)
+
+    try:
+        yield
+    finally:
+        _CHECKED_COARSENING_COMPILE.reset(token)
 
 
 def reject_internal_options(pass_options):
     """Reject internal row-grouping options in a public compile request."""
     for options in (pass_options or {}).values():
         if isinstance(options, Mapping) and LAUNCH_CHECKED_SIZES in options:
-            raise ValueError(
-                f"`{LAUNCH_CHECKED_SIZES}` is internal to automatic row "
-                "coarsening and cannot be requested."
-            )
+            raise ValueError(_INTERNAL_OPTION_ERROR)
 
 
 class GroupReductionRows(Pass):
@@ -40,6 +55,9 @@ class GroupReductionRows(Pass):
 
     def run(self, program, context):
         options = dict(context.pass_options.get(self.name, {}))
+
+        if LAUNCH_CHECKED_SIZES in options and not _CHECKED_COARSENING_COMPILE.get():
+            raise ValueError(_INTERNAL_OPTION_ERROR)
 
         if options.keys() - {"rows", LAUNCH_CHECKED_SIZES}:
             raise ValueError(

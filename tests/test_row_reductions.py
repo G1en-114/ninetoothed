@@ -12,7 +12,7 @@ from ninetoothed.compiler import (
     CompileRequest,
     autotune_row_reductions,
 )
-from ninetoothed.compiler.passes import default_spec
+from ninetoothed.compiler.passes import PipelineSpec, default_spec
 from tests.utils import get_available_devices
 
 PASS = "ssa.group_reduction_rows"
@@ -157,17 +157,27 @@ def test_native_row_group_requires_proof_for_dynamic_residual_shape(backend):
 
 
 @pytest.mark.parametrize("caller", ("torch", "cuda"))
-def test_explicit_pipeline_cannot_claim_launch_checked_sizes(caller):
+@pytest.mark.parametrize("option_source", ("request", "spec", "mapping"))
+def test_explicit_pipeline_cannot_claim_launch_checked_sizes(caller, option_source):
+    pass_options = {PASS: {"launch_checked_sizes": True}}
     request = replace(
         _request(width=8),
         caller=caller,
         arrangement=_residual_arrangement,
         application=_residual_application,
         tensors=tuple(Tensor(2, dtype="float32") for _ in range(3)),
-        pass_options={PASS: {"launch_checked_sizes": True}},
     )
 
-    with pytest.raises(ValueError, match="(launch_checked_sizes|Row grouping)"):
+    if option_source == "request":
+        request = replace(request, pass_options=pass_options)
+    else:
+        spec_type = PipelineSpec if option_source == "spec" else dict
+        request = replace(
+            request,
+            pipeline=spec_type(passes=request.pipeline, pass_options=pass_options),
+        )
+
+    with pytest.raises(ValueError, match="launch_checked_sizes.*internal"):
         DEFAULT_COMPILER.compile(request)
 
 

@@ -47,7 +47,10 @@ def coarsen_row_reductions(compiler, request, compilation):
 
     from ninetoothed.compiler.driver import _compile_kernel
     from ninetoothed.compiler.passes import default_spec
-    from ninetoothed.compiler.row_reductions import LAUNCH_CHECKED_SIZES
+    from ninetoothed.compiler.row_reductions import (
+        LAUNCH_CHECKED_SIZES,
+        _checked_coarsening_compile,
+    )
     from ninetoothed.tensor import ROW_COARSENING
 
     token = ROW_COARSENING.set(rows)
@@ -79,10 +82,11 @@ def coarsen_row_reductions(compiler, request, compilation):
             # The coarsened launch checks these and falls back when they fail.
             LAUNCH_CHECKED_SIZES: True
         }
-        coarsened = _compile_kernel(
-            replace(request, pipeline=pipeline, pass_options=pass_options),
-            module=module,
-        )
+        with _checked_coarsening_compile():
+            coarsened = _compile_kernel(
+                replace(request, pipeline=pipeline, pass_options=pass_options),
+                module=module,
+            )
     except Exception:  # noqa: BLE001 - keep the proven original schedule
         return None
 
