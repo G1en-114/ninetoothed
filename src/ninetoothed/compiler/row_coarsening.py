@@ -58,7 +58,7 @@ def coarsen_row_reductions(compiler, request, compilation):
     finally:
         ROW_COARSENING.reset(token)
 
-    if not _uniformly_coarsened(module, rows):
+    if not _uniformly_coarsened(module, rows, _row_extent(compilation)):
         return None
 
     if any(
@@ -120,9 +120,9 @@ def coarsening_rows(request, compilation):
     ) != ("1",):
         return None
 
-    try:
-        extent = int(str(reduction.get("extent")))
-    except ValueError:
+    extent = _row_extent(compilation)
+
+    if extent is None:
         return None
 
     if extent < 1 or extent & (extent - 1):
@@ -137,6 +137,17 @@ def coarsening_rows(request, compilation):
     rows = min(max_rows, target_elements // extent)
 
     return rows if rows >= 2 else None
+
+
+def _row_extent(compilation):
+    reduction = compilation.artifact.metadata.get("ssa_schedule", {}).get(
+        "reduction", {}
+    )
+
+    try:
+        return int(str(reduction.get("extent")))
+    except ValueError:
+        return None
 
 
 def coarsening_parameters(target):
@@ -181,13 +192,16 @@ def _positive_power_of_two(value, default, name):
     return number
 
 
-def _uniformly_coarsened(module, rows):
-    """Require every arranged tensor to be one widened row tile.
+def _uniformly_coarsened(module, rows, extent):
+    """Require every arranged tensor to move to the same ``rows``-row tiles.
 
-    Coarsening is only equivalent when all tensors move to the same
-    ``rows``-row tiles together; a tensor arranged any other way (an expand,
-    a permutation, a multi-level tile) would keep one-row tiles and split
-    the program domains.
+    Coarsening is only equivalent when all row tensors move to ``rows``-row
+    tiles together; a tensor arranged any other way (a permutation, a slice,
+    a multi-level tile) would keep one-row tiles and split the program
+    domains.  Two broadcast forms of a per-column vector are row independent
+    and allowed: ``v[None, :].expand((n, -1)).tile((1, w))``, which the
+    coarsened arrangement widens like a row tensor, and
+    ``v.tile((w,)).expand((m, -1))``, whose single tile is shared by all rows.
     """
     arranged = 0
 
@@ -198,15 +212,24 @@ def _uniformly_coarsened(module, rows):
             continue
 
         shape = tuple(map(str, attrs.get("application_shape", ())))
+        operations = tuple(attrs.get("layout_operations") or ())
 
-        if (
-            tuple(attrs.get("layout_operations") or ()) != ("tile",)
-            or attrs.get("custom_tiling", True)
-            or len(shape) not in (1, 2)
-            or shape[0] != str(rows)
-        ):
+        if attrs.get("custom_tiling", True):
             return False
 
-        arranged += 1
+        if operations in {("tile",), ("expand", "tile", "unsqueeze")}:
+            if len(shape) not in (1, 2) or shape[0] != str(rows):
+                return False
+
+            if operations != ("tile",) and (
+                attrs.get("source_ndim") != 1 or len(shape) != 2
+            ):
+                return False
+
+            arranged += 1
+        elif operations != ("expand", "tile") or (
+            attrs.get("source_ndim") != 1 or shape != (str(extent),)
+        ):
+            return False
 
     return arranged > 0

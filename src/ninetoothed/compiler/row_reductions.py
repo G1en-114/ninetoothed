@@ -33,6 +33,7 @@ class GroupReductionRows(Pass):
         operations = program.blocks[0].operations
         stores = tuple(op for op in operations if op.opcode == "mem.store")
         reason = None
+        size_constraints = []
 
         if not (
             reduction.get("mode") == "row-vector"
@@ -129,6 +130,7 @@ class GroupReductionRows(Pass):
                 operations,
                 {name: value.type for name, value in values.items()},
                 context.tensors,
+                size_constraints=size_constraints,
             ):
                 reason = (
                     "requires matching reduction input domains without broadcasting"
@@ -139,6 +141,12 @@ class GroupReductionRows(Pass):
             "rows": int(str(shape[0])) if reason is None else 1,
             "reason": reason or "independent arranged reduction rows",
         }
+
+        if reason is None and size_constraints:
+            # Checked at every launch with the other row-group constraints.
+            schedule["row_group"]["program_constraints"] = tuple(
+                dict.fromkeys(size_constraints)
+            )
         group = schedule["row_group"]
 
         if group["enabled"]:

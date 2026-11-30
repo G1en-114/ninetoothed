@@ -1,5 +1,6 @@
 """Prove compatible source-bound domains for arranged reductions."""
 
+import re
 from functools import cache
 
 from ninetoothed.compiler.effects import (
@@ -8,10 +9,25 @@ from ninetoothed.compiler.effects import (
 )
 
 
-def reduction_inputs_share_domain(operations, value_types, tensors):
-    """Prove matching source-bound domains for regular, single-level tiles."""
+def reduction_inputs_share_domain(
+    operations, value_types, tensors, *, size_constraints=None
+):
+    """Prove matching source-bound domains for regular, single-level tiles.
+
+    Every tensor's domain is written with its own size symbols, so ``x`` and
+    ``residual`` tiled alike never compare equal.  When ``size_constraints``
+    is a list, tensors arranged by a plain ``tile`` and of the same source
+    rank are compared under the first such tensor's size symbols, and the
+    ``((size,), (reference,))`` equalities that makes the proof rely on are
+    appended to it for a launch-time validator to check.
+    """
     inputs = {tensor.name: tensor for tensor in tensors}
     producers = {value.name: op for op in operations for value in op.results}
+    renamings = (
+        _size_renamings(tensors, value_types, size_constraints)
+        if size_constraints is not None
+        else {}
+    )
 
     @cache
     def domains(name):
@@ -44,11 +60,13 @@ def reduction_inputs_share_domain(operations, value_types, tensors):
             ):
                 return None
 
+            rename = renamings.get(name, lambda text: text)
+
             return frozenset(
                 {
                     (
-                        tuple(dim.render() for dim in layout.application_shape),
-                        layout.value_accesses[0].predicate.render(),
+                        tuple(rename(dim.render()) for dim in layout.application_shape),
+                        rename(layout.value_accesses[0].predicate.render()),
                     )
                 }
             )
@@ -106,3 +124,42 @@ def reduction_inputs_share_domain(operations, value_types, tensors):
         for op in operations
         if op.opcode.startswith("reduce.")
     )
+
+
+def _size_renamings(tensors, value_types, size_constraints):
+    """Rename plain-tiled tensors' size symbols to the first one's, recording why."""
+    reference = None
+    renamings = {}
+
+    for tensor in tensors:
+        type_ = value_types.get(tensor.name)
+        attrs = {**(type_.attrs if type_ is not None else {}), **tensor.attrs}
+        sizes = tuple(map(str, attrs.get("source_shape", ())))
+
+        if (
+            tuple(attrs.get("layout_operations") or ()) != ("tile",)
+            or attrs.get("custom_tiling", True)
+            or not sizes
+            or not all(re.fullmatch(r"[A-Za-z_]\w*", size) for size in sizes)
+        ):
+            continue
+
+        if reference is None:
+            reference = sizes
+            continue
+
+        if len(sizes) != len(reference) or sizes == reference:
+            continue
+
+        mapping = dict(zip(sizes, reference))
+        pattern = re.compile(r"\b(" + "|".join(map(re.escape, mapping)) + r")\b")
+        renamings[tensor.name] = lambda text, mapping=mapping, pattern=pattern: (
+            pattern.sub(lambda match: mapping[match.group(1)], text)
+        )
+        size_constraints.extend(
+            ((size,), (expected,))
+            for size, expected in mapping.items()
+            if size != expected
+        )
+
+    return renamings

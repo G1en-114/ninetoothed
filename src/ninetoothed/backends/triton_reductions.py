@@ -41,6 +41,7 @@ _OPERATIONS = frozenset(
         "math.log2",
         "math.sqrt",
         "math.rsqrt",
+        "math.erf",
         "cmp.eq",
         "cmp.ne",
         "cmp.lt",
@@ -104,7 +105,15 @@ def analyze_block_reductions(program, context, *, allow_row_vector=False):
     }
 
     if reason is None:
-        constraints = _per_dimension_constraints(program, context)
+        group = schedule.get("row_group", {}) if allow_row_vector else {}
+        constraints = tuple(
+            dict.fromkeys(
+                (
+                    *group.get("program_constraints", ()),
+                    *_per_dimension_constraints(program, context),
+                )
+            )
+        )
 
         if constraints:
             result["program_constraints"] = constraints
@@ -243,6 +252,14 @@ def _rejection(
             # A symbolic outer domain is legal when the row-vector schedule's
             # launch-time validator already proves it equal to the others.
             if _canonical_domain(rendered) in validated_domains:
+                outer_sizes.add(validated_domains)
+                continue
+
+            # Another symbolic domain of the same rank is equated with the
+            # validated ones dimension by dimension at launch (see
+            # ``_per_dimension_constraints``); a mismatch falls back to the
+            # uncoarsened kernel.
+            if any(len(domain) == len(rendered) for domain in validated_domains):
                 outer_sizes.add(validated_domains)
                 continue
 

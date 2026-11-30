@@ -909,6 +909,8 @@ def _runtime_vector_validator(compilation):
             spec.name
             for spec in compilation.kernel.tensors
             if spec.attrs.get("source_ndim", spec.ndim)
+            # Broadcast per-column vectors have no rows of their own.
+            and tuple(spec.attrs.get("layout_operations") or ()) == ("tile",)
         )
         if getattr(compilation, "uncoarsened", None) is not None
         else ()

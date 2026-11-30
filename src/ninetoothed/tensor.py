@@ -19,13 +19,14 @@ def _coarsened_tile_shape(tensor, tile_shape, strides, dilation, floor_mode):
 
     Only active while the compiler re-arranges a row reduction; the leading
     axis of a root tensor is the row axis, for both the reduced 2-D input and
-    a per-row 1-D output.
+    a per-row 1-D output.  A row-broadcast vector ``v[None, :].expand((n, -1))``
+    is widened the same way, since all of its rows are the same.
     """
     rows = ROW_COARSENING.get()
 
     if (
         rows is None
-        or tensor.source is not tensor
+        or not (tensor.source is tensor or _is_row_broadcast(tensor))
         or tensor.ndim not in (1, 2)
         or strides is not None
         or dilation is not None
@@ -37,6 +38,33 @@ def _coarsened_tile_shape(tensor, tile_shape, strides, dilation, floor_mode):
         return tile_shape
 
     return (rows, *tile_shape[1:])
+
+
+def _is_full_slice(index):
+    return isinstance(index, slice) and index == slice(None)
+
+
+def _is_row_broadcast(tensor):
+    """Whether ``tensor`` is ``v[None, :].expand((n, -1))`` of a 1-D root ``v``.
+
+    Every row of such a tensor aliases the same values (row stride zero), so
+    tiling it with more rows reads the same row repeatedly.
+    """
+    history = [(func.__name__, args, kwargs) for func, args, kwargs in tensor._history]
+
+    if (
+        tensor.source.ndim != 1
+        or tensor.ndim != 2
+        or len(history) != 2
+        or history[0] != ("unsqueeze", (0,), {})
+        or history[1][0] != "expand"
+        or history[1][2]
+    ):
+        return False
+
+    shape = history[1][1][0] if history[1][1] else None
+
+    return shape is not None and len(shape) == 2 and shape[1] == -1
 
 
 class _SourceIdentity:
@@ -200,12 +228,17 @@ class Tensor:
                 expanded_indices.append(index)
 
         indices = expanded_indices
+        # A full slice is the identity; dropping it next to other indices keeps
+        # layouts such as ``w[None, :]`` a plain unsqueeze.
+        skip_full_slices = any(not _is_full_slice(index) for index in indices)
 
         output = self
         curr_dim = 0
 
         for index in indices:
-            if index is None:
+            if skip_full_slices and _is_full_slice(index):
+                curr_dim += 1
+            elif index is None:
                 output = output.unsqueeze(curr_dim)
                 curr_dim += 1
             elif isinstance(index, int):
