@@ -5,7 +5,13 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from ninetoothed.auto_tuner import AutoTuner, _default_benchmark
+from ninetoothed.auto_tuner import (
+    REFINE_ROUNDS,
+    REFINE_ROUNDS_VARIABLE,
+    REFINE_TOLERANCE,
+    AutoTuner,
+    _default_benchmark,
+)
 from tests.utils import get_available_devices
 
 
@@ -35,7 +41,13 @@ def test_auto_tuner(args, kwargs, _):
     assert not auto_tuner._cache_path.exists()
 
     auto_tuner(*args, **kwargs)
-    assert benchmark_calls == [_foo, _bar]
+    foo, bar = _foo_delay(*args, **kwargs), _bar_delay(*args, **kwargs)
+    expected_calls = [_foo, _bar]
+
+    if max(foo, bar) <= min(foo, bar) * (1 + REFINE_TOLERANCE):
+        expected_calls += [_foo, _bar] * REFINE_ROUNDS
+
+    assert benchmark_calls == expected_calls
 
     cache_hit_benchmarks = []
     cached_tuner = AutoTuner(
@@ -54,7 +66,7 @@ def test_auto_tuner(args, kwargs, _):
     assert auto_tuner._cache_path.exists()
 
     auto_tuner(*args, **kwargs)
-    assert benchmark_calls == [_foo, _bar]
+    assert benchmark_calls == expected_calls
 
     auto_tuner._get_func_cache_path(_foo).unlink()
 
@@ -100,6 +112,83 @@ def test_auto_tuner_reports_every_failed_candidate(_):
         tuner(1)
 
     assert tuner._best_func == {}
+
+
+def _noisy_benchmark(first_round, later_rounds, calls):
+    """First round favours the slower candidate; later rounds show the truth."""
+
+    def benchmark(function, args, kwargs):
+        del args, kwargs
+        calls.append(function)
+        seen = calls.count(function)
+
+        return first_round[function] if seen == 1 else later_rounds[function][seen - 2]
+
+    return benchmark
+
+
+def test_auto_tuner_remeasures_near_best_candidates(monkeypatch):
+    monkeypatch.delenv(REFINE_ROUNDS_VARIABLE, raising=False)
+    calls = []
+    benchmark = _noisy_benchmark(
+        {_foo: 1.00, _bar: 1.05, _baz: 5.0},
+        {_foo: (1.20, 1.21, 1.19), _bar: (1.04, 1.06, 1.05)},
+        calls,
+    )
+    namespace = f"refine_{uuid.uuid4().hex}"
+    tuner = AutoTuner(
+        (_foo, _bar, _baz),
+        ("foo", "bar", "baz"),
+        benchmark=benchmark,
+        cache_namespace=namespace,
+    )
+
+    tuner(1)
+
+    # The far slower candidate is not timed again.
+    assert calls.count(_baz) == 1
+    assert calls[3:] == [_foo, _bar] * REFINE_ROUNDS
+    assert tuner._best_func[tuner._make_arg_key((1,), {})] is _bar
+
+    cached = AutoTuner(
+        (_foo, _bar, _baz),
+        ("foo", "bar", "baz"),
+        benchmark=lambda *call: pytest.fail("selection should be cached"),
+        cache_namespace=namespace,
+    )
+    cached(1)
+    assert cached._best_func[cached._make_arg_key((1,), {})] is _bar
+
+
+def test_auto_tuner_resolves_ties_by_candidate_order(monkeypatch):
+    monkeypatch.setenv(REFINE_ROUNDS_VARIABLE, "0")
+
+    for timings in ((1.01, 1.00), (1.00, 1.01)):
+        tuner = AutoTuner(
+            (_foo, _bar),
+            ("foo", "bar"),
+            benchmark=lambda function, *_: timings[function is _bar],
+            cache_namespace=f"tie_{uuid.uuid4().hex}",
+        )
+        tuner(1)
+        assert tuner._best_func[tuner._make_arg_key((1,), {})] is _foo
+
+
+def test_auto_tuner_refinement_can_be_disabled(monkeypatch):
+    monkeypatch.setenv(REFINE_ROUNDS_VARIABLE, "0")
+    calls = []
+    benchmark = _noisy_benchmark({_foo: 1.00, _bar: 1.05}, {_foo: (), _bar: ()}, calls)
+    tuner = AutoTuner(
+        (_foo, _bar),
+        ("foo", "bar"),
+        benchmark=benchmark,
+        cache_namespace=f"no_refine_{uuid.uuid4().hex}",
+    )
+
+    tuner(1)
+
+    assert calls == [_foo, _bar]
+    assert tuner._best_func[tuner._make_arg_key((1,), {})] is _foo
 
 
 def _runtime_tensor():
@@ -277,6 +366,10 @@ def _foo(*args, **kwargs):
 
 def _bar(*args, **kwargs):
     time.sleep(_bar_delay(*args, **kwargs))
+
+
+def _baz(*args, **kwargs):
+    del args, kwargs
 
 
 def _deterministic_benchmark(function, args, kwargs):

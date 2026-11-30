@@ -1,4 +1,6 @@
 import math
+import os
+import statistics
 import threading
 
 from ninetoothed.compiler.cache import (
@@ -65,9 +67,7 @@ class AutoTuner:
                 if all(math.isinf(timing) for timing in timings):
                     raise RuntimeError(self._all_candidates_failed_message(arg_key))
 
-                best_timing = min(timings)
-                best_timing_index = timings.index(best_timing)
-                best_func = self._funcs[best_timing_index]
+                best_func = self._funcs[_select(timings)]
                 result = best_func(*args, **kwargs)
                 self._best_func[arg_key] = best_func
 
@@ -98,6 +98,7 @@ class AutoTuner:
                 del self._selection_timings[arg_key]
 
             timings = [self._get_timing(func, args, kwargs) for func in self._funcs]
+            timings = self._refine_timings(timings, args, kwargs)
             self._selection_timings[arg_key] = timings
             write_manifest(
                 self._cache_path,
@@ -105,6 +106,43 @@ class AutoTuner:
             )
 
         return timings
+
+    def _refine_timings(self, timings, args, kwargs):
+        """Re-measure near-best candidates before trusting a single round.
+
+        One benchmark round per candidate is noisy enough that candidates within
+        a few percent of each other swap order between runs.  Candidates within
+        ``REFINE_TOLERANCE`` of the best are therefore timed again for a few
+        interleaved rounds, so slow drift affects them alike, and compared by
+        their median.
+        """
+        rounds = _refine_rounds()
+        finite = [timing for timing in timings if not math.isinf(timing)]
+
+        if rounds < 1 or not finite:
+            return timings
+
+        limit = min(finite) * (1 + REFINE_TOLERANCE)
+        contenders = [i for i, timing in enumerate(timings) if timing <= limit]
+
+        if len(contenders) < 2:
+            return timings
+
+        samples = {i: [timings[i]] for i in contenders}
+
+        for _ in range(rounds):
+            for i in contenders:
+                try:
+                    samples[i].append(self._benchmark(self._funcs[i], args, kwargs))
+                except Exception:  # noqa: BLE001 - keep the measurements so far
+                    pass
+
+        refined = list(timings)
+
+        for i, values in samples.items():
+            refined[i] = statistics.median(values)
+
+        return refined
 
     def _get_timing(self, func, args, kwargs):
         func_key = self._func_to_key[func]
@@ -207,6 +245,33 @@ class AutoTuner:
 
 
 _AUTO_TUNING_CACHE_DIR = CACHE_DIR / "auto_tuning"
+
+
+#: Relative distance from the best first-round timing that is re-measured.
+REFINE_TOLERANCE = 0.1
+#: Extra interleaved rounds for near-best candidates; 0 disables refinement.
+REFINE_ROUNDS = 3
+REFINE_ROUNDS_VARIABLE = "NINETOOTHED_AUTOTUNE_REFINE_ROUNDS"
+
+
+#: Candidates this close to the best are ties, resolved by candidate order so
+#: measurement noise cannot flip the choice between runs.
+TIE_TOLERANCE = 0.02
+
+
+def _select(timings):
+    limit = min(timings) * (1 + TIE_TOLERANCE)
+
+    return next(i for i, timing in enumerate(timings) if timing <= limit)
+
+
+def _refine_rounds():
+    rounds = int(os.environ.get(REFINE_ROUNDS_VARIABLE, REFINE_ROUNDS))
+
+    if rounds < 0:
+        raise ValueError("Auto-tuning refinement rounds must be non-negative.")
+
+    return rounds
 
 
 def _default_benchmark(function, args, kwargs):
