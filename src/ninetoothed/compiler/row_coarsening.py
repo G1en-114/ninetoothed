@@ -165,10 +165,18 @@ def _positive_power_of_two(value, default, name):
     if value is None:
         return default
 
-    number = int(value)
+    message = f"Row coarsening `{name}` must be a positive power of two."
+
+    if type(value) is not int and not isinstance(value, str):
+        raise ValueError(message)
+
+    try:
+        number = int(value)
+    except ValueError as exc:
+        raise ValueError(message) from exc
 
     if number < 1 or number & (number - 1):
-        raise ValueError(f"Row coarsening `{name}` must be a positive power of two.")
+        raise ValueError(message)
 
     return number
 

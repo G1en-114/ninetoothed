@@ -9,6 +9,7 @@ import ninetoothed
 import ninetoothed.language as ntl
 from ninetoothed import Tensor
 from ninetoothed.compiler import DEFAULT_COMPILER, CompileRequest
+from ninetoothed.compiler.cache import compilation_cache_key
 from ninetoothed.compiler.row_coarsening import (
     ELEMENTS_VARIABLE,
     ENVIRONMENT_VARIABLE,
@@ -184,6 +185,36 @@ def test_platform_profiles_tune_or_disable_coarsening(monkeypatch):
     monkeypatch.setenv(MAX_ROWS_VARIABLE, "24")
     with pytest.raises(ValueError, match="power of two"):
         coarsening_parameters(_target())
+
+
+@pytest.mark.parametrize("value", (True, 16.5, "1.5"))
+def test_platform_profiles_reject_non_integer_coarsening_sizes(monkeypatch, value):
+    monkeypatch.delenv(ELEMENTS_VARIABLE, raising=False)
+
+    with pytest.raises(ValueError, match="target_elements.*positive power of two"):
+        coarsening_parameters(_target(target_elements=value))
+
+
+def test_coarsening_sizes_distinguish_compiled_artifacts(monkeypatch):
+    monkeypatch.setenv(ENVIRONMENT_VARIABLE, "1")
+    monkeypatch.setenv(ELEMENTS_VARIABLE, "256")
+    monkeypatch.setenv(MAX_ROWS_VARIABLE, "8")
+    request = CompileRequest(
+        arrangement=_per_row_arrangement,
+        application=_row_sum,
+        tensors=(Tensor(2), Tensor(1), _width(16)),
+        backend="triton",
+        kernel_name="row_coarsening_cache",
+    )
+    first = DEFAULT_COMPILER.compile(request)
+    monkeypatch.setenv(MAX_ROWS_VARIABLE, "16")
+    second = DEFAULT_COMPILER.compile(request)
+
+    assert first.artifact.metadata["row_coarsening"]["rows"] == 8
+    assert second.artifact.metadata["row_coarsening"]["rows"] == 16
+    assert compilation_cache_key(first, toolchain={}) != compilation_cache_key(
+        second, toolchain={}
+    )
 
 
 def test_environment_sizes_change_the_rows(monkeypatch):
