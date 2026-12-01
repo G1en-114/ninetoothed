@@ -21,6 +21,19 @@ def _indexed_min(index, table, out):
     out = ntl.min(values, axis=-1)  # noqa: F841
 
 
+def _lookup_arrangement(index, table, out):
+    return index.tile((4,)), table, out.tile((4,))
+
+
+def _lookup(index, table, out):
+    out = table.source[index]  # noqa: F841
+
+
+def _lookup_with_replacement(index, table, out):
+    selected = ntl.where(index.offsets(0) < index.source.shape[0], index, 1)
+    out = table.source[selected]  # noqa: F841
+
+
 def _compile(application):
     return DEFAULT_COMPILER.compile(
         CompileRequest(
@@ -71,3 +84,28 @@ def test_indexed_source_reduction_masks_partial_index_tile(
     kernel(index, table, out)
 
     torch.testing.assert_close(out, reference(table[index], dim=1), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("device", get_available_devices())
+@pytest.mark.parametrize(
+    ("application", "last_index"), ((_lookup, 0), (_lookup_with_replacement, 1))
+)
+def test_source_lookup_uses_computed_indices_in_partial_tile(
+    device, application, last_index
+):
+    kernel = DEFAULT_COMPILER.materialize(
+        CompileRequest(
+            arrangement=_lookup_arrangement,
+            application=application,
+            tensors=(Tensor(1, other=0), Tensor(1, other=0), Tensor(1)),
+            backend="triton",
+            max_num_configs=1,
+        )
+    )
+    index = torch.tensor([4, 2, 3], device=device, dtype=torch.int64)
+    table = torch.arange(10, 20, device=device, dtype=torch.float32)
+    out = torch.full((4,), float("nan"), device=device)
+
+    kernel(index, table, out)
+
+    torch.testing.assert_close(out, table[[4, 2, 3, last_index]])

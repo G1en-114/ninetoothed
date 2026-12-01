@@ -1526,8 +1526,8 @@ def _operation_expr(op: ssa.Operation, ctx: _EmitContext) -> str:
         tensor = op.operands[0]
         if op.attrs.get("index_broadcast"):
             coords = _current_coords(_value_axes(op.results[0].name, ctx), ctx)
-            indices, mask = _broadcast_source_access(op, coords, ctx)
-            return _load_source_tensor(tensor, indices, ctx, index_mask=mask)
+            indices, _ = _broadcast_source_access(op, coords, ctx)
+            return _load_source_tensor(tensor, indices, ctx)
 
         indices = tuple(_emit_index_value(operand, ctx) for operand in op.operands[1:])
 
@@ -1887,8 +1887,8 @@ def _emit_element(name: str, coords: tuple[str, ...], ctx: _EmitContext) -> str:
     if op.opcode == "tensor.extract":
         base = op.operands[0]
         if op.attrs.get("index_broadcast"):
-            indices, mask = _broadcast_source_access(op, coords, ctx)
-            return _load_source_tensor(base, indices, ctx, index_mask=mask)
+            indices, _ = _broadcast_source_access(op, coords, ctx)
+            return _load_source_tensor(base, indices, ctx)
 
         extract_indices = tuple(
             _emit_index_value(operand, ctx) for operand in op.operands[1:]
@@ -2145,7 +2145,9 @@ def _reduction_input_mask(
         if op.opcode == "tensor.extract":
             base = op.operands[0]
             if op.attrs.get("index_broadcast"):
-                indices, mask = _broadcast_source_access(op, coords, ctx)
+                indices, mask = _broadcast_source_access(
+                    op, coords, ctx, mask_index_domain=True
+                )
                 return _source_bounds_mask(
                     ctx.tensor_infos.get(base), indices, base_mask=mask
                 )
@@ -3870,7 +3872,8 @@ def _index_expr_is_vector(source_index: str, ctx: _EmitContext) -> bool:
     )
 
 
-def _broadcast_source_access(op, coords, ctx):
+def _broadcast_source_access(op, coords, ctx, *, mask_index_domain=False):
+    """Resolve source coordinates and optionally check the reduction domain."""
     result_axes = _value_axes(op.results[0].name, ctx)
     indices = []
     masks = []
@@ -3886,21 +3889,18 @@ def _broadcast_source_access(op, coords, ctx):
         if ctx.target.c_style_syntax and not _integer_expr(index):
             index = ctx.target.index_cast(index)
         indices.append(index)
-        mask = _reduction_input_mask(operand, index_coords, ctx)
-        if mask is not None:
-            masks.append(mask)
+        # Ordinary loads use the computed index, including explicit fill
+        # values. Reductions separately exclude lanes outside the index tile.
+        if mask_index_domain:
+            mask = _reduction_input_mask(operand, index_coords, ctx)
+            if mask is not None:
+                masks.append(mask)
 
     mask = " & ".join(f"({item})" for item in dict.fromkeys(masks)) or None
     return tuple(indices), mask
 
 
-def _load_source_tensor(
-    name: str,
-    indices: tuple[str, ...],
-    ctx: _EmitContext,
-    *,
-    index_mask: str | None = None,
-) -> str:
+def _load_source_tensor(name: str, indices: tuple[str, ...], ctx: _EmitContext) -> str:
     info = ctx.tensor_infos.get(name)
     source_index = _target_index_expr(ctx.target, _source_linear_index(info, indices))
     base_mask = (
@@ -3908,8 +3908,6 @@ def _load_source_tensor(
         if ctx.target.vector_value_semantics
         else ctx.mask_expr
     )
-    if index_mask is not None:
-        base_mask = f"({base_mask}) & ({index_mask})" if base_mask else index_mask
     mask = _source_bounds_mask(info, indices, base_mask=base_mask)
 
     return _masked_load(name, source_index, mask, info, ctx)
