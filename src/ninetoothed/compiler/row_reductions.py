@@ -148,7 +148,7 @@ class GroupReductionRows(Pass):
             "target_shape",
         }:
             reason = "requires one terminal whole-output store"
-        elif any(
+        elif launch_checked_sizes and any(
             op.attrs.get("axis") != 1
             for op in operations
             if op.opcode.startswith("reduce.")
