@@ -71,7 +71,7 @@ def test_multicore_launch_and_fallback_share_contiguous_ranges():
     assert "#define NT_ASCENDC_MAX_BLOCKS 8" in source
     assert "GetBlockNum()" in source
     assert "GetBlockIdx()!=0 ||" not in source
-    assert "if (GetSubBlockIdx()!=0)" in source
+    assert "GetSubBlockIdx()" not in source
     assert "if (!nt_parallel && nt_block != 0) return;" in source
     assert "if (nt_blocks > nt_outer_total) nt_blocks = nt_outer_total;" in source
     assert "<<<(uint32_t)nt_blocks, nullptr," in source
@@ -158,6 +158,7 @@ def test_unsafe_output_access_uses_serial_source(arrangement, application, reaso
     serial = _lower(arrangement, application)
     opted_in = _lower(arrangement, application, max_blocks=8)
     assert opted_in.primary_source == serial.primary_source
+    assert "GetBlockIdx()!=0 || GetSubBlockIdx()!=0" in opted_in.primary_source
     assert opted_in.metadata["ascendc_execution"]["parallel_rejection"] == reason
 
 
