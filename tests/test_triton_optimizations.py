@@ -82,6 +82,45 @@ def test_integer_identities_are_not_applied_to_unknown_values():
     assert _optimize(source) == source
 
 
+def test_paired_division_and_modulo_preserve_signed_int32_values():
+    source = _optimize("quotient = index // B\nremainder = index % B")
+    assert source.count("//") == 1
+    assert "%" not in source
+    index = torch.arange(-17, 18, dtype=torch.int32)
+    scope = {"index": index, "B": 4}
+    exec(source, scope)
+    torch.testing.assert_close(scope["quotient"], index // 4)
+    torch.testing.assert_close(scope["remainder"], index % 4)
+    assert scope["remainder"].dtype == index.dtype
+
+
+def test_integer_cse_respects_rebinding_and_control_flow():
+    source = _optimize(
+        "first = index // B\nindex = index + 1\nsecond = index // B\n"
+        "if flag:\n    branch = index // B\n"
+        "for step in range(2):\n    loop = index // B\n"
+    )
+    assert "_nt_div_" not in source
+    assert source.count("//") == 4
+
+
+def test_repeated_multidimensional_tile_counts_share_division():
+    source = _optimize(
+        "a = (index - 1) // B + 1\nb = (index - 1) // B + 1\nc = (index - 1) // B + 1\n"
+    )
+    assert source.count("//") == 1
+    assert source.count("_nt_div_") == 4
+
+
+@pytest.mark.parametrize("dimensions", (2, 3, 4))
+def test_strided_multidimensional_indices_share_division(dimensions):
+    expressions = [f"axis_{axis} = index // B" for axis in range(dimensions)]
+    expressions += [f"lane_{axis} = index % B" for axis in range(dimensions)]
+    source = _optimize("\n".join(expressions))
+    assert source.count("//") == 1
+    assert "%" not in source
+
+
 def test_mask_retains_real_bounds_and_removes_only_duplicates_and_implied_terms():
     source = _optimize(
         "result = (index < end) & (index >= 0) & (index % B >= 0) "

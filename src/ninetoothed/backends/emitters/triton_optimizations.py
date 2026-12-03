@@ -7,10 +7,11 @@ from itertools import accumulate
 
 
 def optimize_body(body, *, index_names, positive_tiles, reserved_names):
-    """Simplify integer indices, then reuse identical reads in each basic block."""
+    """Simplify integer indices, then reuse arithmetic and reads in basic blocks."""
     simplifier = _IndexSimplifier(index_names, positive_tiles)
     simplifier.visit(ast.parse(body))
     body = _apply_edits(body, simplifier.edits)
+    body = _integer_cse(body, index_names, positive_tiles, reserved_names)
 
     tree = ast.parse(body)
     groups = []
@@ -415,6 +416,155 @@ def _conjuncts(node):
         yield from _conjuncts(node.right)
     else:
         yield node
+
+
+def _integer_cse(body, index_names, positive_tiles, reserved_names):
+    """Share pure integer arithmetic without moving it across writes or branches."""
+    tree = ast.parse(body)
+    classifier = _IndexSimplifier(index_names, positive_tiles)
+    groups = []
+
+    def scan(statements):
+        active = {}
+
+        for statement in statements:
+            if isinstance(statement, (ast.If, ast.For, ast.While)):
+                active.clear()
+                scan(statement.body)
+                scan(statement.orelse)
+                continue
+
+            if (
+                not isinstance(statement, ast.Assign)
+                or not all(isinstance(target, ast.Name) for target in statement.targets)
+                or not _pure_expression(statement.value, allow_load=True)
+            ):
+                active.clear()
+                continue
+
+            for node in ast.walk(statement.value):
+                kind = None
+
+                if (
+                    _binary(node, (ast.FloorDiv, ast.Mod))
+                    and classifier._index(node.left)
+                    and classifier._positive_tile(node.right)
+                ):
+                    kind = "mod" if isinstance(node.op, ast.Mod) else "div"
+                    key = ("div", ast.dump(node.left), ast.dump(node.right))
+                    expression = node
+                elif (
+                    _binary(node, ast.Add)
+                    and _integer(node.right, 1)
+                    and _binary(node.left, ast.FloorDiv)
+                    and _binary(node.left.left, ast.Sub)
+                    and _integer(node.left.left.right, 1)
+                    and classifier._index(node.left.left.left)
+                    and classifier._positive_tile(node.left.right)
+                ):
+                    kind = "tile"
+                    key = ("tile", ast.dump(node))
+                    expression = node
+                else:
+                    continue
+
+                if key not in active:
+                    dependencies = frozenset(
+                        part.id
+                        for part in ast.walk(expression)
+                        if isinstance(part, ast.Name)
+                    )
+                    group = _IntegerGroup(statement, expression, dependencies)
+                    active[key] = group
+                    groups.append(group)
+
+                active[key].uses.append((node, kind))
+
+            writes = {target.id for target in statement.targets}
+            active = {
+                key: group
+                for key, group in active.items()
+                if group.dependencies.isdisjoint(writes)
+            }
+
+    scan(tree.body)
+    names = set(reserved_names) | {
+        node.id for node in ast.walk(tree) if isinstance(node, ast.Name)
+    }
+    edits = []
+    occupied = []
+    next_id = 0
+
+    # Larger tile-count expressions take precedence over their nested division.
+    for group in sorted(groups, key=lambda item: -len(ast.unparse(item.expression))):
+        divisions = [node for node, kind in group.uses if kind == "div"]
+
+        if not (len(group.uses) > 1 and (divisions or group.uses[0][1] == "tile")):
+            continue
+
+        uses = [
+            (node, kind)
+            for node, kind in group.uses
+            if not any(_inside(node, used) or _inside(used, node) for used in occupied)
+        ]
+
+        if len(uses) < 2:
+            continue
+
+        name = f"_nt_div_{next_id}"
+
+        while name in names:
+            next_id += 1
+            name = f"_nt_div_{next_id}"
+
+        names.add(name)
+        next_id += 1
+        first = min(uses, key=lambda item: (item[0].lineno, item[0].col_offset))[0]
+        statement = next(
+            statement
+            for statement in ast.walk(tree)
+            if isinstance(statement, ast.Assign)
+            and statement.lineno == first.lineno
+            and statement.col_offset <= first.col_offset
+        )
+        position = (statement.lineno, statement.col_offset)
+        indent = " " * statement.col_offset
+        expression = group.expression
+
+        if group.uses[0][1] != "tile":
+            expression = ast.BinOp(
+                left=expression.left, op=ast.FloorDiv(), right=expression.right
+            )
+
+        edits.append(
+            (position, position, f"{name} = {ast.unparse(expression)}\n{indent}")
+        )
+
+        for node, kind in uses:
+            replacement = name
+
+            if kind == "mod":
+                replacement = f"(({ast.unparse(node.left)}) - ({name}) * ({ast.unparse(node.right)}))"
+
+            edits.append(_edit(node, replacement))
+            occupied.append(node)
+
+    return _apply_edits(body, edits)
+
+
+def _inside(inner, outer):
+    return (outer.lineno, outer.col_offset) <= (inner.lineno, inner.col_offset) and (
+        inner.end_lineno,
+        inner.end_col_offset,
+    ) <= (outer.end_lineno, outer.end_col_offset)
+
+
+@dataclass
+class _IntegerGroup:
+    statement: ast.stmt
+    expression: ast.expr
+    dependencies: frozenset[str]
+    uses: list[tuple[ast.expr, str]] = field(default_factory=list)
 
 
 _PURE_INTRINSICS = frozenset(
