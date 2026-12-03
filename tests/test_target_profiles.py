@@ -721,6 +721,13 @@ def test_ascend_triton_profiles_bound_flat_launch_grid(platform):
     assert "if _ninetoothed_num_warps > 65535:" in source
 
 
+@pytest.mark.parametrize("platform", ("ascend-910b2c", "ascend-910b3", "ascend-910b4"))
+def test_ascendc_profiles_default_to_forty_blocks(platform):
+    assert (
+        default_platform_registry().get(platform).metadata["ascendc_max_blocks"] == 40
+    )
+
+
 def test_dot_operand_coercion_is_driven_by_profile_metadata(compiler_registry):
     coerced_profile = PlatformProfile(
         name="coerced-dot",

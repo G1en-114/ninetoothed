@@ -46,10 +46,18 @@ def _lower(
 @pytest.mark.parametrize(
     "platform", ("generic", "ascend-910b2c", "ascend-910b3", "ascend-910b4")
 )
-def test_default_and_explicit_one_keep_serial_source(platform):
+def test_profile_default_and_explicit_one(platform):
     default = _lower(platform=platform)
     serial = _lower(platform=platform, max_blocks=1)
-    assert default.primary_source == serial.primary_source
+    expected = 1 if platform == "generic" else 40
+    assert default.metadata["ascendc_execution"]["max_blocks"] == expected
+
+    if expected == 1:
+        assert default.primary_source == serial.primary_source
+    else:
+        assert "#define NT_ASCENDC_MAX_BLOCKS 40" in default.primary_source
+        assert "<<<(uint32_t)nt_blocks, nullptr," in default.primary_source
+
     assert "<<<1, nullptr," in serial.primary_source
     assert "GetBlockIdx()!=0 || GetSubBlockIdx()!=0" in serial.primary_source
     assert "NT_ASCENDC_MAX_BLOCKS" not in serial.primary_source
@@ -62,6 +70,18 @@ def test_default_and_explicit_one_keep_serial_source(platform):
         "scalar_executor": "block-zero/subblock-zero",
         "parallel_scalar_stores": False,
     }
+
+
+@pytest.mark.parametrize("platform", ("ascend-910b2c", "ascend-910b3", "ascend-910b4"))
+def test_profile_default_can_be_overridden_by_environment(platform, monkeypatch):
+    monkeypatch.setenv("NINETOOTHED_ASCENDC_MAX_BLOCKS", "1")
+    assert _lower(platform=platform).metadata["ascendc_execution"]["max_blocks"] == 1
+    assert (
+        _lower(platform=platform, max_blocks=7).metadata["ascendc_execution"][
+            "max_blocks"
+        ]
+        == 7
+    )
 
 
 def test_multicore_launch_and_fallback_share_contiguous_ranges():
