@@ -128,11 +128,7 @@ def tensor_read_pressure(program):
                     local = dict(values)
                     if code == "scf.for":
                         induction, *carried = region.args
-                        local[induction.name] = _ReadValue(
-                            dependent=any(
-                                value.roots or value.dependent for value in operands[:3]
-                            )
-                        )
+                        local[induction.name] = _ReadValue(dependent=True)
                         for arg, initial in zip(carried, operands[3:]):
                             local[arg.name] = _ReadValue(
                                 initial.roots if initial.pointer else frozenset(),

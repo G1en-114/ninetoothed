@@ -617,7 +617,7 @@ def _platform_num_warps(program, schedule, context):
                     f"{label}: `require_no_loop_indexed_loads` must be boolean."
                 )
 
-        values = warps if isinstance(policy, tuple) else (warps,)
+        values = warps if isinstance(warps, tuple) else (warps,)
         if not values or any(
             type(value) is not int or value < 1 or value & (value - 1)
             for value in values

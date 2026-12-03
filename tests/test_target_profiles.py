@@ -390,7 +390,9 @@ def test_elementwise_profile_warps_count_distinct_tensor_reads(
     } == {expected}
 
 
-@pytest.mark.parametrize(("address", "expected"), (("cursor", 4), ("0", 1)))
+@pytest.mark.parametrize(
+    ("address", "expected"), (("cursor", 4), ("step", 4), ("0", 1))
+)
 @pytest.mark.parametrize(
     "load", ("table.source[{}]", "ntl.load(table.source.data_ptr() + {})")
 )
@@ -462,6 +464,25 @@ def test_triton_profile_rejects_invalid_warp_policy(compiler_registry, policy, e
     compiler_registry.register(profile)
     with pytest.raises(ValueError, match=f"triton_num_warps.*{error}"):
         _compile_warps(profile.name, _pointwise_warp_frontend(1))
+
+
+def test_triton_profile_accepts_tuple_warps_in_mapping(compiler_registry):
+    profile = PlatformProfile(
+        name="tuple-warps",
+        backend_modes={"triton": frozenset({"jit"})},
+        metadata={
+            "triton_num_warps": {
+                "elementwise-grid": {"warps": (1, 4), "max_input_tensors": 3}
+            }
+        },
+    )
+    compiler_registry.register(profile)
+    compilation = _compile_warps(profile.name, _pointwise_warp_frontend(2))
+
+    assert tuple(
+        candidate["num_warps"]
+        for candidate in compilation.launch_plan.tuning_candidates
+    ) == (1, 4)
 
 
 @pytest.mark.parametrize(
