@@ -8,9 +8,15 @@ from itertools import accumulate
 
 def optimize_body(body, *, index_names, positive_tiles, reserved_names):
     """Simplify integer indices, then reuse arithmetic and reads in basic blocks."""
-    simplifier = _IndexSimplifier(index_names, positive_tiles)
-    simplifier.visit(ast.parse(body))
-    body = _apply_edits(body, simplifier.edits)
+    for _ in range(4):
+        simplifier = _IndexSimplifier(index_names, positive_tiles)
+        simplifier.visit(ast.parse(body))
+
+        if not simplifier.edits:
+            break
+
+        body = _apply_edits(body, simplifier.edits)
+
     body = _integer_cse(body, index_names, positive_tiles, reserved_names)
 
     tree = ast.parse(body)
@@ -93,11 +99,165 @@ def _tl_intrinsic(node):
     return None
 
 
+def _shape_atoms(node, scalar_names=frozenset()):
+    """Identify vector operands whose broadcast axes an expression must retain."""
+    atoms = set()
+
+    def collect(part):
+        if isinstance(part, ast.Subscript) and _arange_bound(part) is not None:
+            atoms.add(ast.dump(part))
+        elif isinstance(part, ast.Call) and _tl_intrinsic(part.func) == "arange":
+            atoms.add(ast.dump(part))
+        elif isinstance(part, ast.Name) and part.id not in scalar_names | {"tl"}:
+            atoms.add(ast.dump(part))
+        elif isinstance(part, ast.Call):
+            for arg in part.args:
+                collect(arg)
+
+            for keyword in part.keywords:
+                collect(keyword.value)
+        else:
+            for child in ast.iter_child_nodes(part):
+                collect(child)
+
+    collect(node)
+
+    return atoms
+
+
+def _arange_bound(node):
+    """Return the exclusive positive bound of a simple zero-based arange."""
+    while isinstance(node, ast.Subscript):
+        if not _pure_axis_slice(node.slice):
+            return None
+
+        node = node.value
+
+    if (
+        isinstance(node, ast.Call)
+        and _tl_intrinsic(node.func) == "arange"
+        and not node.keywords
+        and len(node.args) == 2
+        and _integer(node.args[0], 0)
+        and isinstance(node.args[1], ast.Constant)
+        and type(node.args[1].value) is int
+        and node.args[1].value > 0
+    ):
+        return node.args[1].value
+    return None
+
+
+def _pure_axis_slice(node):
+    if isinstance(node, ast.Tuple):
+        return all(_pure_axis_slice(part) for part in node.elts)
+    return (isinstance(node, ast.Constant) and node.value is None) or (
+        isinstance(node, ast.Slice)
+        and node.lower is None
+        and node.upper is None
+        and node.step is None
+    )
+
+
 class _IndexSimplifier(ast.NodeTransformer):
     def __init__(self, index_names, positive_tiles):
         self.index_names = index_names
         self.positive_tiles = positive_tiles
         self.edits = []
+
+    def _shape_atoms(self, node):
+        return _shape_atoms(node, self.positive_tiles)
+
+    def _is_scalar_index(self, node):
+        if isinstance(node, ast.Constant):
+            return type(node.value) is int
+
+        if isinstance(node, ast.Name):
+            return node.id in self.positive_tiles
+
+        if isinstance(node, ast.Call):
+            return (
+                _tl_intrinsic(node.func) in {"program_id", "num_programs"}
+                and not node.keywords
+                and all(self._is_scalar_index(arg) for arg in node.args)
+            )
+
+        if isinstance(node, ast.UnaryOp):
+            return isinstance(node.op, (ast.UAdd, ast.USub)) and self._is_scalar_index(
+                node.operand
+            )
+
+        if isinstance(node, ast.BinOp):
+            return (
+                isinstance(node.op, (ast.Add, ast.Sub, ast.Mult, ast.FloorDiv, ast.Mod))
+                and self._is_scalar_index(node.left)
+                and self._is_scalar_index(node.right)
+            )
+        return False
+
+    def _tile_coordinate(self, node):
+        if not (
+            _binary(node, (ast.FloorDiv, ast.Mod)) and self._positive_tile(node.right)
+        ):
+            return None
+
+        divisor = node.right
+
+        if not (isinstance(divisor, ast.Constant) and type(divisor.value) is int):
+            return None
+
+        numerator = node.left
+
+        if not _binary(numerator, ast.Add):
+            return None
+
+        for product, lane in (
+            (numerator.left, numerator.right),
+            (numerator.right, numerator.left),
+        ):
+            if not _binary(product, ast.Mult):
+                continue
+
+            for factor, tile in (
+                (product.left, product.right),
+                (product.right, product.left),
+            ):
+                if (
+                    _same(tile, divisor)
+                    and self._index(factor)
+                    and (
+                        _integer(lane, 0)
+                        or (
+                            _arange_bound(lane) is not None
+                            and _arange_bound(lane) <= divisor.value
+                        )
+                    )
+                ):
+                    return factor if isinstance(node.op, ast.FloorDiv) else lane
+        return None
+
+    def _rewrite_coordinates(self, node):
+        """Rewrite coordinates only when the enclosing expression keeps every axis."""
+        required = self._shape_atoms(node)
+
+        class Rewriter(ast.NodeTransformer):
+            def visit_Call(self, call):
+                return call
+
+            def visit_BinOp(self, part):
+                replacement = self_outer._tile_coordinate(part)
+
+                if replacement is not None:
+                    return replacement
+                return self.generic_visit(part)
+
+        self_outer = self
+        candidate = Rewriter().visit(
+            ast.fix_missing_locations(ast.parse(ast.unparse(node), mode="eval").body)
+        )
+
+        if self._shape_atoms(candidate) == required and not _same(candidate, node):
+            return candidate
+        return node
 
     def _index(self, node):
         if isinstance(node, ast.Name):
@@ -308,63 +468,88 @@ class _IndexSimplifier(ast.NodeTransformer):
             for clause in clauses
             if self._nonnegative_guard(clause)
         }
-        kept = {}
+        required_atoms = self._shape_atoms(node)
+        kept = list(clauses)
+        seen = set()
 
         for clause in clauses:
-            if not (
+            key = ast.dump(clause)
+            removable = key in seen or (
                 self._implied_bound(clause, nonnegative)
                 or self._tile_upper_bound(clause, clauses, nonnegative)
-            ):
-                kept.setdefault(ast.dump(clause), clause)
-
-        if any(
-            not (
-                isinstance(clause, ast.Compare)
-                and isinstance(clause.left, ast.Constant)
-                and isinstance(clause.comparators[0], ast.Constant)
+                or self._true_bound(clause)
             )
-            for clause in kept.values()
-        ):
-            for key, clause in tuple(kept.items()):
+            seen.add(key)
+
+            if removable:
+                remaining = kept.copy()
+                remaining.remove(clause)
+
                 if (
-                    isinstance(clause, ast.Compare)
-                    and len(clause.ops) == 1
-                    and isinstance(clause.left, ast.Constant)
-                    and isinstance(clause.comparators[0], ast.Constant)
-                    and type(clause.left.value) is int
-                    and type(clause.comparators[0].value) is int
-                    and type(clause.ops[0])
-                    in {
-                        ast.Lt: operators.lt,
-                        ast.LtE: operators.le,
-                        ast.Gt: operators.gt,
-                        ast.GtE: operators.ge,
-                        ast.Eq: operators.eq,
-                    }
-                    and {
-                        ast.Lt: operators.lt,
-                        ast.LtE: operators.le,
-                        ast.Gt: operators.gt,
-                        ast.GtE: operators.ge,
-                        ast.Eq: operators.eq,
-                    }[type(clause.ops[0])](
-                        clause.left.value, clause.comparators[0].value
-                    )
+                    remaining
+                    and set().union(*(self._shape_atoms(part) for part in remaining))
+                    >= required_atoms
                 ):
-                    del kept[key]
+                    kept = remaining
 
         if len(kept) == len(clauses):
             return node
 
-        result, *rest = kept.values()
+        result, *rest = kept
 
         for clause in rest:
             result = ast.BinOp(left=result, op=ast.BitAnd(), right=clause)
         return result
 
+    def _true_bound(self, clause):
+        if not isinstance(clause, ast.Compare) or len(clause.ops) != 1:
+            return False
+
+        left, right = clause.left, clause.comparators[0]
+        op = clause.ops[0]
+
+        if isinstance(left, ast.Constant) and isinstance(right, ast.Constant):
+            if type(left.value) is int and type(right.value) is int:
+                operations = {
+                    ast.Lt: operators.lt,
+                    ast.LtE: operators.le,
+                    ast.Gt: operators.gt,
+                    ast.GtE: operators.ge,
+                    ast.Eq: operators.eq,
+                }
+                operation = operations.get(type(op))
+
+                return operation is not None and operation(left.value, right.value)
+
+        if isinstance(op, ast.GtE) and _integer(right, 0):
+            return (
+                isinstance(left, ast.Call)
+                and _tl_intrinsic(left.func) == "program_id"
+                and not left.keywords
+            ) or _arange_bound(left) is not None
+
+        bound = _arange_bound(left)
+
+        return (
+            bound is not None
+            and isinstance(op, ast.Lt)
+            and isinstance(right, ast.Constant)
+            and type(right.value) is int
+            and right.value >= bound
+        )
+
     def visit_BinOp(self, node):
         first_edit = len(self.edits)
-        replacement = self._roundtrip(node) if isinstance(node.op, ast.Add) else None
+        replacement = (
+            self._rewrite_coordinates(node)
+            if isinstance(node.op, (ast.Add, ast.BitAnd))
+            else None
+        )
+
+        if replacement is node:
+            replacement = (
+                self._roundtrip(node) if isinstance(node.op, ast.Add) else None
+            )
 
         if replacement is not None:
             replacement = self.visit(replacement)
@@ -374,6 +559,9 @@ class _IndexSimplifier(ast.NodeTransformer):
                 self._roundtrip(node) if isinstance(node.op, ast.Add) else None
             )
             replacement = replacement or self._simplify(node)
+
+        if replacement is node and isinstance(node.op, (ast.Add, ast.BitAnd)):
+            replacement = self._rewrite_coordinates(node)
 
         if replacement is not node:
             self.edits[first_edit:] = [_edit(node, f"({ast.unparse(replacement)})")]
@@ -388,6 +576,36 @@ class _IndexSimplifier(ast.NodeTransformer):
 
             if linear is not node:
                 return linear
+
+        if (
+            isinstance(node.left, ast.Constant)
+            and type(node.left.value) is int
+            and isinstance(node.right, ast.Constant)
+            and type(node.right.value) is int
+        ):
+            operations = {
+                ast.Add: operators.add,
+                ast.Sub: operators.sub,
+                ast.Mult: operators.mul,
+                ast.FloorDiv: operators.floordiv,
+                ast.Mod: operators.mod,
+            }
+            operation = operations.get(type(node.op))
+
+            if operation is not None and (
+                not isinstance(node.op, (ast.FloorDiv, ast.Mod)) or node.right.value
+            ):
+                value = operation(node.left.value, node.right.value)
+
+                if abs(value) < 2**62:
+                    return ast.Constant(value)
+
+        coordinate = self._tile_coordinate(node)
+
+        if coordinate is not None and self._shape_atoms(
+            coordinate
+        ) == self._shape_atoms(node):
+            return coordinate
 
         for operator, identity in ((ast.Add, 0), (ast.Mult, 1), (ast.FloorDiv, 1)):
             if isinstance(node.op, operator):
@@ -406,7 +624,46 @@ class _IndexSimplifier(ast.NodeTransformer):
             and _integer(node.right, 1)
             and self._index(node.left)
         ):
-            return ast.BinOp(left=node.left, op=ast.Mult(), right=ast.Constant(0))
+            return (
+                ast.Constant(0)
+                if self._is_scalar_index(node.left)
+                else ast.BinOp(left=node.left, op=ast.Mult(), right=ast.Constant(0))
+            )
+
+        if isinstance(node.op, ast.Mult):
+            if _integer(node.left, 0) and self._is_scalar_index(node.right):
+                return ast.Constant(0)
+
+            if _integer(node.right, 0) and self._is_scalar_index(node.left):
+                return ast.Constant(0)
+
+        if (
+            _binary(node, (ast.FloorDiv, ast.Mod))
+            and _integer(node.left, 0)
+            and self._positive_tile(node.right)
+        ):
+            return ast.Constant(0)
+        return node
+
+    def visit_UnaryOp(self, node):
+        first_edit = len(self.edits)
+        self.generic_visit(node)
+
+        if (
+            isinstance(node.op, (ast.UAdd, ast.USub))
+            and isinstance(node.operand, ast.Constant)
+            and type(node.operand.value) is int
+        ):
+            value = (
+                node.operand.value
+                if isinstance(node.op, ast.UAdd)
+                else -node.operand.value
+            )
+
+            if abs(value) < 2**62:
+                self.edits[first_edit:] = [_edit(node, str(value))]
+
+                return ast.Constant(value)
         return node
 
 
@@ -666,9 +923,19 @@ def _pure_expression(expression, *, allow_load):
     for node in ast.walk(expression):
         if isinstance(node, ast.Call):
             intrinsic = _tl_intrinsic(node.func)
+            constant_conversion = (
+                isinstance(node.func, ast.Name)
+                and node.func.id in {"float", "int"}
+                and not node.keywords
+                and len(node.args) == 1
+                and isinstance(node.args[0], ast.Constant)
+                and type(node.args[0].value) in {str, int, float}
+            )
 
-            if not _pure_call(node.func) and not (
-                intrinsic == "load" and allow_load and _is_plain_load(node)
+            if (
+                not constant_conversion
+                and not _pure_call(node.func)
+                and not (intrinsic == "load" and allow_load and _is_plain_load(node))
             ):
                 return False
         elif isinstance(node, ast.Compare):

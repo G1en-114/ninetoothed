@@ -68,13 +68,18 @@ def test_integer_offsets_and_tile_bound_require_complete_guards():
     assert "index // B <" not in source
     assert "0 < 1" not in _optimize("result = (0 < 1) & (index < end)")
     assert "0 < 1" in _optimize("result = (0 < 1)")
-    assert "0 < 1" in _optimize("result = (0 < 1) & (1 > 0)")
+    assert _optimize("result = (0 < 1) & (1 > 0)").count("<") == 0
 
 
 @pytest.mark.parametrize("divisor", ("unknown_tile", "0", "-2", "2.0", "2147483648"))
 def test_roundtrip_requires_proven_positive_int32_tile(divisor):
     original = f"result = (index // ({divisor})) * ({divisor}) + index % ({divisor})"
-    assert _optimize(original) == original
+    result = _optimize(original)
+
+    if divisor == "-2":
+        assert "// -2" in result and "% -2" in result
+    else:
+        assert result == original
 
 
 def test_integer_identities_are_not_applied_to_unknown_values():
@@ -147,6 +152,92 @@ def test_load_cse_handles_embedded_calls_and_runs_once_per_straight_line_block()
     assert source.count("tl.load(") == 1
     assert "_nt_load_1 = tl.load(" in source
     assert source.count("_nt_load_1") == 4
+
+
+@pytest.mark.parametrize("conversion", ("float('inf')", "int('1')"))
+def test_constant_conversion_allows_load_cse_through_reduction_identity(conversion):
+    load = f"tl.load(x + index, mask=valid, other=-{conversion})"
+    source = _optimize(
+        f"first = {load}\n"
+        f"identity = _nt_reduction_identity(({load}).dtype, 'max', ())\n"
+        f"last = {load}\n"
+    )
+    assert source.count("tl.load(") == 1
+    assert source.count("_nt_load_1") == 4
+    ast.parse(source)
+
+
+def test_scalar_folding_reaches_fixed_point_without_erasing_vector_shape():
+    source = _optimize(
+        "result = tl.program_id(0) // (((31)) // 32 + 1) "
+        "+ tl.program_id(0) % 1 * 32 + 0 * 32"
+    )
+    assert ast.unparse(ast.parse(source)) == "result = tl.program_id(0)"
+    assert ast.unparse(ast.parse(_optimize("result = 0 // B + 0 % B"))) == (
+        "result = 0"
+    )
+    assert ast.unparse(ast.parse(_optimize("result = +3 + -2"))) == "result = 1"
+    vector = _optimize("result = offsets % 1")
+    assert "offsets * 0" in vector
+    assert _optimize("result = 0 * offsets") == "result = 0 * offsets"
+
+
+def test_2d_tile_coordinates_simplify_only_when_broadcast_axes_survive():
+    row = "tl.arange(0, 32)[:, None]"
+    column = "tl.arange(0, 32)[None, :]"
+    linear = f"({row} * 32 + {column})"
+    quotient, remainder = f"{linear} // 32", f"{linear} % 32"
+    isolated = _optimize(f"result = {quotient}")
+    assert "// 32" in isolated
+    pointer = _optimize(
+        f"result = ptr + ({quotient}) * stride_0 + ({remainder}) * stride_1"
+    )
+    assert "//" not in pointer and "%" not in pointer
+    assert row in pointer and column in pointer
+    mask = _optimize(f"result = ({quotient} < rows) & ({remainder} < columns)")
+    assert "//" not in mask and "%" not in mask
+    assert row in mask and column in mask
+    assert "//" not in _optimize(f"result = (0 * 32 + {column}) // 32 + {column}")
+
+
+@pytest.mark.parametrize("product", ("{row} * 32", "32 * {row}"))
+@pytest.mark.parametrize("reverse", (False, True))
+def test_tile_coordinate_accepts_both_product_and_sum_orders(product, reverse):
+    row = "tl.arange(0, 32)[:, None]"
+    column = "tl.arange(0, 16)[None, :]"
+    term = product.format(row=row)
+    linear = f"{column} + {term}" if reverse else f"{term} + {column}"
+    source = _optimize(
+        f"result = ptr + (({linear}) // 32) * s0 + (({linear}) % 32) * s1"
+    )
+    assert "//" not in source and "%" not in source
+    assert row in source and column in source
+
+
+def test_tile_coordinate_rejects_lanes_outside_divisor():
+    row = "tl.arange(0, 32)[:, None]"
+    column = "tl.arange(0, 64)[None, :]"
+    linear = f"{row} * 32 + {column}"
+    source = _optimize(
+        f"result = ptr + (({linear}) // 32) * s0 + (({linear}) % 32) * s1"
+    )
+    assert "// 32" in source
+    assert column in source
+
+
+def test_true_mask_bounds_keep_the_last_reference_to_each_vector_axis():
+    column = "tl.arange(0, 32)[None, :]"
+    source = _optimize(
+        f"result = ({column} >= 0) & ({column} < 32) "
+        "& (tl.program_id(0) >= 0) & (0 < 1) & (0 >= 0)"
+    )
+    assert ast.unparse(ast.parse(source)) == f"result = {column} < 32"
+    assert f"{column} < 32" in _optimize(
+        f"result = ({column} < 32) & (tl.program_id(0) >= 0)"
+    )
+    assert f"{column} >= 0" in _optimize(
+        f"result = ({column} >= 0) & (tl.program_id(0) >= 0)"
+    )
 
 
 def test_load_cse_crosses_pure_math_and_helpers():
@@ -309,6 +400,48 @@ def test_pointwise_source_simplifies_tiled_index_and_loads(
     assert body.count("//") == divisions + (profile == "ascend-910b4")
     assert "%" not in body
     assert "tl.load(x + index," in body
+
+
+def test_coarsened_softmax_compiles_with_one_load_and_no_vector_division():
+    from tests.test_row_coarsening import _cases
+
+    arrangement, application, tensors = _cases(32)["softmax"]
+    artifact = DEFAULT_COMPILER.compile(
+        CompileRequest(
+            arrangement=arrangement,
+            application=application,
+            tensors=tensors,
+            backend="triton",
+            max_num_configs=1,
+            kernel_name="optimized_softmax",
+        )
+    ).artifact
+    assert artifact.metadata["row_coarsening"] == {"rows": 32}
+    tree = ast.parse(artifact.primary_source)
+    kernel = next(
+        node
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name == "optimized_softmax_kernel"
+    )
+    loads = [
+        node
+        for node in ast.walk(kernel)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "load"
+    ]
+    assert len(loads) == 1
+    assert not any(
+        isinstance(node, ast.BinOp)
+        and isinstance(node.op, (ast.FloorDiv, ast.Mod))
+        and any(
+            isinstance(part, ast.Call)
+            and isinstance(part.func, ast.Attribute)
+            and part.func.attr == "arange"
+            for part in ast.walk(node.left)
+        )
+        for node in ast.walk(kernel)
+    )
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
