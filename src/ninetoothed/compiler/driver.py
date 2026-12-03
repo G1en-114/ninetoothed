@@ -62,6 +62,7 @@ class Compilation:
     pass_trace: tuple[str, ...]
     target: TargetContext | None = None
     uncoarsened: "Compilation | None" = None
+    row_width_specialization: Any | None = None
 
     def __post_init__(self) -> None:
         if self.target is None:
@@ -99,13 +100,25 @@ class Compiler:
     """Facade for pure SSA compilation and optional runtime materialization."""
 
     def compile(self, request: CompileRequest) -> Compilation:
-        from ninetoothed.compiler.row_coarsening import coarsen_row_reductions
+        from ninetoothed.compiler.row_coarsening import (
+            coarsen_row_reductions,
+            row_width_specialization,
+        )
         from ninetoothed.compiler.row_reductions import reject_internal_options
 
         reject_internal_options(request.pass_options)
         compilation = _compile_kernel(request, module=self.frontend(request))
+        coarsened = coarsen_row_reductions(self, request, compilation)
 
-        return coarsen_row_reductions(self, request, compilation) or compilation
+        if coarsened is not None:
+            return coarsened
+
+        specialization = row_width_specialization(request, compilation)
+
+        if specialization is None:
+            return compilation
+
+        return replace(compilation, row_width_specialization=specialization)
 
     def frontend(self, request: CompileRequest) -> FrontendModule:
         """Freeze a Python application into verified, target-neutral IR."""

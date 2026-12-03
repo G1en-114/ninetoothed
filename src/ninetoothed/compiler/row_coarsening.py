@@ -14,6 +14,13 @@ the existing row-grouping pass, and keeps the result only when the backend
 proves a block row-group schedule for it.  Anything else keeps the original
 compilation, so the transformation never changes which kernels compile.
 
+A row width given by a tensor size symbol, as in ``x.tile((1, -1))``, is only
+known at launch.  Such a kernel keeps its compilation and records a width
+specialization: the first launch with an eligible width compiles the same
+request with that size bound to the value, which then coarsens like a static
+width.  The specialized kernel only runs for that width, since its launch
+contract checks the bound size; every other launch uses the original kernel.
+
 Set ``NINETOOTHED_ROW_COARSENING=0`` to disable it.  A platform profile can
 tune or disable it through ``metadata["triton_row_coarsening"]`` with the keys
 ``enabled``, ``target_elements`` and ``max_rows``; the environment variables
@@ -22,7 +29,8 @@ override the two sizes, e.g. to sweep them on a new device.
 """
 
 import os
-from dataclasses import replace
+from dataclasses import dataclass, replace
+from typing import Any
 
 from ninetoothed.backends.core import Target
 
@@ -109,8 +117,121 @@ def coarsen_row_reductions(compiler, request, compilation):
 
 def coarsening_rows(request, compilation):
     """Return the rows per tile to coarsen ``compilation`` to, if eligible."""
-    if os.environ.get(ENVIRONMENT_VARIABLE, "1") == "0":
+    if not _unit_row_reduction(request, compilation):
         return None
+
+    extent = _row_extent(compilation)
+
+    if extent is None:
+        return None
+
+    return _rows_for_width(extent, coarsening_parameters(compilation.target))
+
+
+@dataclass(frozen=True)
+class RowWidthSpecialization:
+    """Bind a launch-time row width to coarsen a symbolic-width reduction.
+
+    ``request`` is the original Python request.  ``bindings`` are the shape
+    bindings ``(symbol, public argument, dimension)`` of every row tensor's
+    width; a launch is specialized only when they all hold one eligible value.
+    """
+
+    request: Any
+    bindings: tuple[tuple[str, str, int], ...]
+
+
+def row_width_specialization(request, compilation):
+    """Return how to specialize a symbolic-width row reduction, or ``None``.
+
+    The kernel must qualify for coarsening in every way except a static row
+    width, and that width must be the size of a tensor argument.  A width set
+    by a meta-parameter is not a size of the data: binding it would change
+    the arrangement, not refine it, so such kernels are not specialized.
+    """
+    if not _unit_row_reduction(request, compilation) or _row_extent(compilation):
+        return None
+
+    if coarsening_parameters(compilation.target) is None:
+        return None
+
+    shapes = {
+        binding.name: binding
+        for binding in compilation.launch_abi.kernel_args
+        if binding.kind == "shape"
+        and binding.source is not None
+        and isinstance(binding.dim, int)
+    }
+    extent = str(
+        compilation.artifact.metadata["ssa_schedule"]["reduction"].get("extent")
+    )
+    symbols = [extent]
+
+    for tensor in compilation.kernel.tensors:
+        attrs = tensor.attrs
+        shape = tuple(map(str, attrs.get("application_shape", ())))
+
+        if (
+            tuple(attrs.get("layout_operations") or ()) == ("tile",)
+            and attrs.get("source_ndim") == 2
+            and len(shape) == 2
+            and not shape[1].isdigit()
+            and shape[1] not in symbols
+        ):
+            symbols.append(shape[1])
+
+    if any(symbol not in shapes for symbol in symbols):
+        return None
+
+    return RowWidthSpecialization(
+        request=request,
+        bindings=tuple(
+            (symbol, shapes[symbol].source, shapes[symbol].dim) for symbol in symbols
+        ),
+    )
+
+
+def specialized_width(widths, parameters):
+    """Return the common row width to specialize for, if it would coarsen.
+
+    ``parameters`` are the ``coarsening_parameters`` of the target.
+    """
+    if not widths or any(width != widths[0] for width in widths):
+        return None
+
+    width = widths[0]
+
+    if isinstance(width, bool) or not isinstance(width, int):
+        return None
+
+    return width if _rows_for_width(width, parameters) is not None else None
+
+
+def compile_width_specialization(specialization, width):
+    """Compile the request with its row width bound to ``width``.
+
+    Return the compilation only if it was coarsened; it then carries its own
+    uncoarsened fallback for the other launch-checked constraints.
+    """
+    from ninetoothed.compiler.driver import DEFAULT_COMPILER
+
+    request = specialization.request
+    values = dict(request.specialization_values or {}) | {
+        symbol: width for symbol, _source, _dim in specialization.bindings
+    }
+    compilation = DEFAULT_COMPILER.compile(
+        replace(request, specialization_values=values)
+    )
+
+    if "row_coarsening" not in compilation.artifact.metadata:
+        return None
+
+    return compilation
+
+
+def _unit_row_reduction(request, compilation):
+    if os.environ.get(ENVIRONMENT_VARIABLE, "1") == "0":
+        return False
 
     if (
         request.frontend is not None
@@ -120,31 +241,22 @@ def coarsening_rows(request, compilation):
         or request.pipeline is not None
         or compilation.target.backend != Target.TRITON
     ):
-        return None
+        return False
 
     metadata = compilation.artifact.metadata
 
     if not metadata.get("program_mode", {}).get("vector"):
-        return None
+        return False
 
     reduction = metadata.get("ssa_schedule", {}).get("reduction", {})
 
-    if reduction.get("mode") != "row-vector" or tuple(
+    return reduction.get("mode") == "row-vector" and tuple(
         map(str, reduction.get("parallel_shape", ()))
-    ) != ("1",):
-        return None
+    ) == ("1",)
 
-    extent = _row_extent(compilation)
 
-    if extent is None:
-        return None
-
-    if extent < 1 or extent & (extent - 1):
-        return None
-
-    parameters = coarsening_parameters(compilation.target)
-
-    if parameters is None:
+def _rows_for_width(extent, parameters):
+    if parameters is None or extent < 1 or extent & (extent - 1):
         return None
 
     target_elements, max_rows = parameters

@@ -237,7 +237,97 @@ def _materialize(compilation):
 
         handle._launch = launch_with_fallback
 
+    specialization = getattr(compilation, "row_width_specialization", None)
+
+    if specialization is not None:
+        handle._launch = _row_width_dispatch(
+            handle._launch, compilation, specialization
+        )
+
     return handle
+
+
+_UNCOMPILED = object()
+
+
+def _row_width_dispatch(launch, compilation, specialization):
+    """Route launches with an eligible row width to a coarsened specialization.
+
+    The width is read from the public arguments on every call.  The first
+    launch with a width that would coarsen compiles the request with that
+    width bound; that kernel checks the bound size at launch, so it only ever
+    runs for this width.  Any other width, a failed or uncoarsened
+    specialization, or an argument without a shape uses ``launch`` unchanged.
+    """
+    from ninetoothed.compiler.row_coarsening import (
+        coarsening_parameters,
+        compile_width_specialization,
+        specialized_width,
+    )
+    from ninetoothed.compiler.runtime import materialize
+
+    parameters = coarsening_parameters(compilation.target)
+    positions = {
+        name: index for index, name in enumerate(compilation.launch_abi.public_args)
+    }
+    reads = tuple(
+        (positions.get(source), source, dim)
+        for _symbol, source, dim in specialization.bindings
+    )
+    variants = {}
+    lock = threading.Lock()
+
+    def widths(args, kwargs):
+        result = []
+
+        for position, source, dim in reads:
+            if position is not None and position < len(args):
+                value = args[position]
+            else:
+                value = kwargs.get(source)
+
+            shape = getattr(value, "shape", None)
+
+            if shape is None or not -len(shape) <= dim < len(shape):
+                return None
+
+            result.append(int(shape[dim]))
+
+        return result
+
+    def specialized(width):
+        variant = variants.get(width, _UNCOMPILED)
+
+        if variant is not _UNCOMPILED:
+            return variant
+
+        with lock:
+            variant = variants.get(width, _UNCOMPILED)
+
+            if variant is _UNCOMPILED:
+                try:
+                    coarsened = compile_width_specialization(specialization, width)
+                    variant = None if coarsened is None else materialize(coarsened)
+                except Exception:  # noqa: BLE001 - keep the original kernel
+                    variant = None
+
+                variants[width] = variant
+
+        return variant
+
+    def launch_with_width(*args, **kwargs):
+        observed = widths(args, kwargs)
+        width = None if observed is None else specialized_width(observed, parameters)
+        variant = None if width is None else specialized(width)
+
+        if variant is None:
+            return launch(*args, **kwargs)
+
+        return variant(*args, **kwargs)
+
+    launch_with_width.row_width_variants = variants
+
+    return launch_with_width
 
 
 def _candidate_launch(compilation, launch, kernel, candidate, validate_bindings):
