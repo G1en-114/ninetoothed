@@ -291,7 +291,10 @@ def test_flagship_broadcast_norms_match_torch(device, dtype, rows, case):
         if case == "rms"
         else (Tensor(2), Tensor(1), Tensor(1), Tensor(2), _width(width))
     )
-    kernel = _make(arrangement, application, tensors, f"flagship_{case}_{dtype}_{rows}")
+    dtype_name = str(dtype).split(".")[-1]
+    kernel = _make(
+        arrangement, application, tensors, f"flagship_{case}_{dtype_name}_{rows}"
+    )
     x = torch.randn((rows, width), device=device, dtype=dtype)
     weight = torch.randn((width,), device=device, dtype=dtype)
     bias = torch.randn_like(weight)
