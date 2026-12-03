@@ -11,6 +11,7 @@ from ninetoothed.backends.core import Target
 from ninetoothed.backends.emitters import ssa as common
 from ninetoothed.backends.emitters.base import EmitterTarget, ModuleRenderContext
 from ninetoothed.backends.emitters.expressions import replace_symbols
+from ninetoothed.backends.emitters.triton_optimizations import optimize_body
 from ninetoothed.compiler.layout import LayoutTransfer, serialize_layout_transfer
 from ninetoothed.ir import Kernel, ssa
 from ninetoothed.naming import is_meta
@@ -598,6 +599,28 @@ class TritonTarget(EmitterTarget):
 
         runtime_params = set(kernel.metadata.get("runtime_shape_params", ()))
         private_meta = tuple(context.private_meta_parameters)
+        positive_tiles = {
+            name
+            for name, domain in kernel.metadata.get("meta_domains", {}).items()
+            if 0 < domain["lower"] <= domain["upper"] < 2**31
+        } | {name for name, value in private_meta if 0 < value < 2**31}
+        scalar_args = {
+            tensor.name
+            for tensor in kernel.tensors
+            if tensor.attrs.get("source_ndim", tensor.ndim) == 0
+        }
+        body = optimize_body(
+            body,
+            index_names=(set(context.shape_params) - scalar_args)
+            | {self.index_name, "offsets", "BLOCK"}
+            | positive_tiles,
+            positive_tiles={"BLOCK", *positive_tiles},
+            reserved_names=(
+                *context.variables,
+                *context.outputs,
+                *context.shape_params,
+            ),
+        )
         params = ",\n    ".join(
             (
                 *context.variables,

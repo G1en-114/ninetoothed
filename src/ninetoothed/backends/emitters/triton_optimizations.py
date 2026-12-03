@@ -1,0 +1,362 @@
+"""Conservative optimizations for emitted Triton kernel bodies."""
+
+import ast
+from dataclasses import dataclass, field
+from itertools import accumulate
+
+
+def optimize_body(body, *, index_names, positive_tiles, reserved_names):
+    """Simplify integer indices, then reuse identical reads in each basic block."""
+    simplifier = _IndexSimplifier(index_names, positive_tiles)
+    simplifier.visit(ast.parse(body))
+    body = _apply_edits(body, simplifier.edits)
+
+    tree = ast.parse(body)
+    groups = []
+    _collect_loads(tree.body, groups)
+    names = set(reserved_names) | {
+        node.id for node in ast.walk(tree) if isinstance(node, ast.Name)
+    }
+    edits = []
+    next_id = 0
+
+    for group in groups:
+        if len(group.uses) < 2:
+            continue
+
+        name = f"_nt_load_{next_id}"
+
+        while name in names:
+            next_id += 1
+            name = f"_nt_load_{next_id}"
+
+        next_id += 1
+        load = group.uses[0]
+        start = (group.statement.lineno, group.statement.col_offset)
+        indent = " " * start[1]
+        edits.append((start, start, f"{name} = {ast.unparse(load)}\n{indent}"))
+        edits.extend(_edit(use, name) for use in group.uses)
+
+    return _apply_edits(body, edits)
+
+
+def _edit(node, replacement):
+    return (
+        (node.lineno, node.col_offset),
+        (node.end_lineno, node.end_col_offset),
+        replacement,
+    )
+
+
+def _apply_edits(source, edits):
+    if not edits:
+        return source
+
+    data = source.encode()
+    starts = tuple(accumulate(map(len, data.splitlines(keepends=True)), initial=0))
+    pieces = []
+    cursor = 0
+
+    for (line, column), (end_line, end_column), replacement in sorted(edits):
+        start = starts[line - 1] + column
+        pieces.extend((data[cursor:start], replacement.encode()))
+        cursor = starts[end_line - 1] + end_column
+
+    return b"".join((*pieces, data[cursor:])).decode()
+
+
+def _same(left, right):
+    return ast.dump(left) == ast.dump(right)
+
+
+def _integer(node, value):
+    return (
+        isinstance(node, ast.Constant)
+        and type(node.value) is int
+        and node.value == value
+    )
+
+
+def _binary(node, operator):
+    return isinstance(node, ast.BinOp) and isinstance(node.op, operator)
+
+
+def _tl_intrinsic(node):
+    if (
+        isinstance(node, ast.Attribute)
+        and isinstance(node.value, ast.Name)
+        and node.value.id == "tl"
+    ):
+        return node.attr
+    return None
+
+
+class _IndexSimplifier(ast.NodeTransformer):
+    def __init__(self, index_names, positive_tiles):
+        self.index_names = index_names
+        self.positive_tiles = positive_tiles
+        self.edits = []
+
+    def _index(self, node):
+        if isinstance(node, ast.Name):
+            return node.id in self.index_names
+        if isinstance(node, ast.Constant):
+            return type(node.value) is int
+        if isinstance(node, ast.BinOp):
+            return isinstance(
+                node.op, (ast.Add, ast.Sub, ast.Mult, ast.FloorDiv, ast.Mod)
+            ) and (self._index(node.left) and self._index(node.right))
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
+            return self._index(node.operand)
+        if isinstance(node, ast.Subscript):
+            return self._index(node.value) and all(
+                isinstance(part, (ast.Constant, ast.Slice, ast.Tuple))
+                for part in ast.walk(node.slice)
+                if isinstance(part, ast.expr) or isinstance(part, ast.Slice)
+            )
+        return (
+            isinstance(node, ast.Call)
+            and _tl_intrinsic(node.func) in {"arange", "program_id", "cdiv"}
+            and not node.keywords
+            and all(self._index(arg) for arg in node.args)
+        )
+
+    def _positive_tile(self, node):
+        """Require a positive scalar divisor that cannot widen an integer index."""
+        if isinstance(node, ast.Name):
+            return node.id in self.positive_tiles
+        return (
+            isinstance(node, ast.Constant)
+            and type(node.value) is int
+            and 0 < node.value < 2**31
+        )
+
+    def _roundtrip(self, node):
+        for product, mod in ((node.left, node.right), (node.right, node.left)):
+            if not (_binary(product, ast.Mult) and _binary(mod, ast.Mod)):
+                continue
+            if not (self._positive_tile(mod.right) and self._index(mod.left)):
+                continue
+            for div, factor in (
+                (product.left, product.right),
+                (product.right, product.left),
+            ):
+                if (
+                    _binary(div, ast.FloorDiv)
+                    and _same(div.left, mod.left)
+                    and (_same(div.right, mod.right) and _same(factor, mod.right))
+                ):
+                    return mod.left
+        return None
+
+    def _nonnegative_guard(self, node):
+        return (
+            isinstance(node, ast.Compare)
+            and len(node.ops) == 1
+            and isinstance(node.ops[0], ast.GtE)
+            and _integer(node.comparators[0], 0)
+            and self._index(node.left)
+        )
+
+    def _implied_bound(self, node, nonnegative):
+        """Use a same-shape nonnegative guard to prove tile-local bounds."""
+        if not isinstance(node, ast.Compare) or len(node.ops) != 1:
+            return False
+        coordinate = node.left
+        if not (
+            _binary(coordinate, (ast.Mod, ast.FloorDiv))
+            and self._positive_tile(coordinate.right)
+            and ast.dump(coordinate.left) in nonnegative
+        ):
+            return False
+        return self._nonnegative_guard(node) or (
+            isinstance(coordinate.op, ast.Mod)
+            and isinstance(node.ops[0], ast.Lt)
+            and _same(node.comparators[0], coordinate.right)
+        )
+
+    def _mask(self, node):
+        if _same(node.left, node.right) and _pure_expression(
+            node.left, allow_load=False
+        ):
+            return node.left
+
+        clauses = tuple(_conjuncts(node))
+        if not all(
+            (
+                isinstance(clause, ast.Compare)
+                or isinstance(clause, ast.Name)
+                and clause.id == "mask"
+            )
+            and _pure_expression(clause, allow_load=False)
+            for clause in clauses
+        ):
+            return node
+
+        nonnegative = {
+            ast.dump(clause.left)
+            for clause in clauses
+            if self._nonnegative_guard(clause)
+        }
+        kept = {}
+        for clause in clauses:
+            if not self._implied_bound(clause, nonnegative):
+                kept.setdefault(ast.dump(clause), clause)
+
+        if len(kept) == len(clauses):
+            return node
+
+        result, *rest = kept.values()
+        for clause in rest:
+            result = ast.BinOp(left=result, op=ast.BitAnd(), right=clause)
+        return result
+
+    def visit_BinOp(self, node):
+        first_edit = len(self.edits)
+        replacement = self._roundtrip(node) if isinstance(node.op, ast.Add) else None
+
+        if replacement is not None:
+            replacement = self.visit(replacement)
+        else:
+            self.generic_visit(node)
+            replacement = self._simplify(node)
+
+        if replacement is not node:
+            self.edits[first_edit:] = [_edit(node, f"({ast.unparse(replacement)})")]
+        return replacement
+
+    def _simplify(self, node):
+        if isinstance(node.op, ast.BitAnd):
+            return self._mask(node)
+
+        for operator, identity in ((ast.Add, 0), (ast.Mult, 1), (ast.FloorDiv, 1)):
+            if isinstance(node.op, operator):
+                if _integer(node.right, identity) and self._index(node.left):
+                    return node.left
+                if (
+                    operator is not ast.FloorDiv
+                    and _integer(node.left, identity)
+                    and self._index(node.right)
+                ):
+                    return node.right
+
+        if (
+            _binary(node, ast.Mod)
+            and _integer(node.right, 1)
+            and self._index(node.left)
+        ):
+            return ast.BinOp(left=node.left, op=ast.Mult(), right=ast.Constant(0))
+        return node
+
+
+def _conjuncts(node):
+    if _binary(node, ast.BitAnd):
+        yield from _conjuncts(node.left)
+        yield from _conjuncts(node.right)
+    else:
+        yield node
+
+
+_PURE_INTRINSICS = frozenset(
+    {
+        "abs",
+        "arange",
+        "cast",
+        "cdiv",
+        "full",
+        "maximum",
+        "minimum",
+        "num_programs",
+        "program_id",
+        "where",
+    }
+)
+
+
+def _is_plain_load(node):
+    return (
+        len(node.args) == 1
+        and all(keyword.arg in {"mask", "other"} for keyword in node.keywords)
+        and all(_pure_expression(arg, allow_load=False) for arg in node.args)
+        and all(
+            _pure_expression(keyword.value, allow_load=False)
+            for keyword in node.keywords
+        )
+    )
+
+
+def _pure_expression(expression, *, allow_load):
+    for node in ast.walk(expression):
+        if isinstance(node, ast.Call):
+            intrinsic = _tl_intrinsic(node.func)
+
+            if intrinsic not in _PURE_INTRINSICS and not (
+                intrinsic == "load" and allow_load and _is_plain_load(node)
+            ):
+                return False
+        elif isinstance(node, ast.Compare):
+            if len(node.ops) != 1:
+                return False
+        elif isinstance(node, ast.expr) and not isinstance(
+            node,
+            (
+                ast.Attribute,
+                ast.BinOp,
+                ast.Constant,
+                ast.Name,
+                ast.Slice,
+                ast.Subscript,
+                ast.Tuple,
+                ast.UnaryOp,
+            ),
+        ):
+            return False
+
+    return True
+
+
+@dataclass
+class _LoadGroup:
+    statement: ast.stmt
+    dependencies: frozenset[str]
+    uses: list[ast.Call] = field(default_factory=list)
+
+
+def _collect_loads(statements, groups):
+    """Start fresh at every effect or control-flow boundary, irrespective of aliasing."""
+    available = {}
+
+    for statement in statements:
+        if isinstance(statement, (ast.If, ast.For, ast.While)):
+            available.clear()
+            _collect_loads(statement.body, groups)
+            _collect_loads(statement.orelse, groups)
+            continue
+
+        if (
+            not isinstance(statement, ast.Assign)
+            or not all(isinstance(target, ast.Name) for target in statement.targets)
+            or not _pure_expression(statement.value, allow_load=True)
+        ):
+            available.clear()
+            continue
+
+        for node in ast.walk(statement.value):
+            if not isinstance(node, ast.Call) or _tl_intrinsic(node.func) != "load":
+                continue
+
+            key = ast.dump(node)
+            if key not in available:
+                dependencies = frozenset(
+                    part.id for part in ast.walk(node) if isinstance(part, ast.Name)
+                )
+                available[key] = _LoadGroup(statement, dependencies)
+                groups.append(available[key])
+            available[key].uses.append(node)
+
+        writes = {target.id for target in statement.targets}
+        available = {
+            key: group
+            for key, group in available.items()
+            if group.dependencies.isdisjoint(writes)
+        }
