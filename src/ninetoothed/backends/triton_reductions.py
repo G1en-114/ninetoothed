@@ -271,6 +271,16 @@ def _rejection(
                 outer_sizes.add(validated_domains)
                 continue
 
+            if (
+                group.get("launch_checked_sizes")
+                and reference is not None
+                and len(reference) == 2
+                and _canonical_domain(reference) in validated_domains
+                and _checked_broadcast_vector(tensor, context, group)
+            ):
+                outer_sizes.add(validated_domains)
+                continue
+
             return "requires a static outer program domain"
 
         outer_sizes.add(prod(outer))
@@ -312,6 +322,58 @@ def _per_dimension_constraints(program, context):
             )
 
     return tuple(constraints)
+
+
+def _checked_broadcast_vector(tensor, context, group):
+    """Prove a 1D tile reads one column vector for every program row."""
+    import sympy
+
+    attrs = tensor.attrs
+    if (
+        attrs.get("source_ndim") != 1
+        or tuple(attrs.get("layout_operations") or ()) != ("expand", "tile")
+        or tensor.layout is None
+        or len(tensor.layout.value_accesses) != 1
+    ):
+        return False
+    templates = tuple(attrs.get("access_templates") or ())
+    if len(templates) != 1:
+        return False
+    offsets = tuple(templates[0].get("offsets", ()))
+    if len(offsets) != 1:
+        return False
+    try:
+        offset = sympy.sympify(offsets[0])
+    except (sympy.SympifyError, TypeError):
+        return False
+    if sympy.Symbol("outer_index") in offset.free_symbols:
+        return False
+    row = next(
+        (
+            candidate
+            for candidate in context.tensors
+            if tuple(candidate.attrs.get("layout_operations") or ()) == ("tile",)
+            and candidate.attrs.get("source_ndim") == 2
+        ),
+        None,
+    )
+    if row is None:
+        return False
+    source = tuple(map(str, attrs.get("source_shape", ())))
+    row_source = tuple(map(str, row.attrs.get("source_shape", ())))
+    constraints = tuple(group.get("program_constraints", ()))
+    return (
+        len(source) == 1
+        and len(row_source) == 2
+        and tuple(map(str, attrs.get("application_shape", ())))
+        == tuple(map(str, row.attrs.get("application_shape", ())))[1:]
+        and ((source[0],), (row_source[1],)) in constraints
+        and (
+            (tensor.layout.view_shape[0].render(),),
+            (row.layout.view_shape[0].render(),),
+        )
+        in constraints
+    )
 
 
 def _reference_domain(program, context):

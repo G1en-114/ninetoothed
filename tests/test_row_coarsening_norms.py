@@ -6,6 +6,10 @@ import torch
 import ninetoothed
 import ninetoothed.language as ntl
 from ninetoothed import Tensor
+from ninetoothed.backends.materializers.triton import (
+    _RowProgramDomainMismatch,
+    _runtime_vector_validator,
+)
 from ninetoothed.compiler import DEFAULT_COMPILER, CompileRequest
 from ninetoothed.compiler.row_coarsening import ENVIRONMENT_VARIABLE
 from tests.utils import get_available_devices
@@ -160,6 +164,29 @@ def _rms_mixed_rank_arrangement(x, weight, out, width):
     return x_arranged, weight, out.tile((1, width.value)), width
 
 
+def _layer_mixed_rank_arrangement(x, weight, bias, out, width):
+    x_arranged = x.tile((1, width.value))
+    weight = weight.tile((width.value,)).expand((x_arranged.shape[0], -1))
+    bias = bias.tile((width.value,)).expand((x_arranged.shape[0], -1))
+    return x_arranged, weight, bias, out.tile((1, width.value)), width
+
+
+def _layer_norm(x, weight, bias, out, width):
+    value = x.to(ntl.float32)
+    mean = ntl.sum(value, axis=1) / width
+    centered = value - mean[:, None]
+    variance = ntl.sum(centered * centered, axis=1) / width
+    out = centered * ntl.rsqrt(variance[:, None] + 1e-5) * weight + bias  # noqa: F841
+
+
+def _unsafe_mixed_rank_arrangement(x, weight, out, width):
+    arranged = x.tile((1, width.value))
+    # This source has its own row domain; expanding it cannot prove a
+    # single shared 1D vector for every row of the coarsened input.
+    weight = weight.tile((1, width.value)).expand((arranged.shape[0], -1))
+    return arranged, weight, out.tile((1, width.value)), width
+
+
 def _make(arrangement, application, tensors, name):
     return ninetoothed.make(
         arrangement, application, tensors, max_num_configs=1, kernel_name=name
@@ -168,7 +195,7 @@ def _make(arrangement, application, tensors, name):
 
 @pytest.mark.parametrize(
     ("arrangement", "coarsened"),
-    ((_rms_unsqueeze_arrangement, True), (_rms_mixed_rank_arrangement, False)),
+    ((_rms_unsqueeze_arrangement, True), (_rms_mixed_rank_arrangement, True)),
 )
 def test_broadcast_forms(arrangement, coarsened):
     width = 16
@@ -184,6 +211,131 @@ def test_broadcast_forms(arrangement, coarsened):
     ).artifact.metadata
 
     assert ("row_coarsening" in metadata) is coarsened
+
+
+def test_nonuniform_mixed_rank_weight_stays_uncoarsened():
+    metadata = DEFAULT_COMPILER.compile(
+        CompileRequest(
+            arrangement=_unsafe_mixed_rank_arrangement,
+            application=_rms_norm,
+            tensors=(Tensor(2), Tensor(2), Tensor(2), _width(16)),
+            backend="triton",
+            max_num_configs=1,
+        )
+    ).artifact.metadata
+    assert "row_coarsening" not in metadata
+
+
+@pytest.mark.parametrize("case", ("rms", "layer"))
+def test_flagship_layout_has_launch_checked_weight_width(case):
+    width = 16
+    arrangement = (
+        _rms_mixed_rank_arrangement if case == "rms" else _layer_mixed_rank_arrangement
+    )
+    application = _rms_norm if case == "rms" else _layer_norm
+    tensors = (
+        (Tensor(2), Tensor(1), Tensor(2), _width(width))
+        if case == "rms"
+        else (Tensor(2), Tensor(1), Tensor(1), Tensor(2), _width(width))
+    )
+    compilation = DEFAULT_COMPILER.compile(
+        CompileRequest(
+            arrangement=arrangement,
+            application=application,
+            tensors=tensors,
+            backend="triton",
+            max_num_configs=1,
+        )
+    )
+    assert compilation.uncoarsened is not None
+    group = compilation.artifact.metadata["ssa_schedule"]["row_group"]
+    assert group["enabled"] and group["program_constraints"]
+    validate = _runtime_vector_validator(compilation)
+    x = torch.empty((100, width))
+    public = {
+        "x": x,
+        "weight": torch.empty(width),
+        "out": torch.empty_like(x),
+        "width": width,
+    }
+    if case == "layer":
+        public["bias"] = torch.empty(width)
+    validate(public)
+    public["weight"] = torch.empty(2 * width)
+    with pytest.raises(_RowProgramDomainMismatch):
+        validate(public)
+
+
+@pytest.mark.parametrize("device", get_available_devices())
+@pytest.mark.parametrize("dtype", (torch.float32, torch.float16))
+@pytest.mark.parametrize("rows", (1, 63, 64, 1000))
+@pytest.mark.parametrize("case", ("rms", "layer"))
+def test_flagship_broadcast_norms_match_torch(device, dtype, rows, case):
+    width = 32
+    arrangement = (
+        _rms_mixed_rank_arrangement if case == "rms" else _layer_mixed_rank_arrangement
+    )
+    application = _rms_norm if case == "rms" else _layer_norm
+    tensors = (
+        (Tensor(2), Tensor(1), Tensor(2), _width(width))
+        if case == "rms"
+        else (Tensor(2), Tensor(1), Tensor(1), Tensor(2), _width(width))
+    )
+    kernel = _make(arrangement, application, tensors, f"flagship_{case}_{dtype}_{rows}")
+    x = torch.randn((rows, width), device=device, dtype=dtype)
+    weight = torch.randn((width,), device=device, dtype=dtype)
+    bias = torch.randn_like(weight)
+    out = torch.full_like(x, float("nan"))
+    if case == "rms":
+        kernel(x, weight, out, width)
+        expected = _reference("rms_norm", x, None, weight, None)
+    else:
+        kernel(x, weight, bias, out, width)
+        expected = torch.nn.functional.layer_norm(
+            x.float(), (width,), weight.float(), bias.float(), EPS
+        )
+    tolerance = {} if dtype == torch.float32 else {"atol": 2e-2, "rtol": 2e-2}
+    torch.testing.assert_close(out, expected.to(dtype), **tolerance)
+
+
+@pytest.mark.parametrize("device", get_available_devices())
+@pytest.mark.parametrize("case", ("rms", "layer"))
+def test_flagship_weight_mismatch_falls_back(device, case, monkeypatch):
+    width = 16
+    arrangement = (
+        _rms_mixed_rank_arrangement if case == "rms" else _layer_mixed_rank_arrangement
+    )
+    application = _rms_norm if case == "rms" else _layer_norm
+    tensors = (
+        (Tensor(2), Tensor(1), Tensor(2), _width(width))
+        if case == "rms"
+        else (Tensor(2), Tensor(1), Tensor(1), Tensor(2), _width(width))
+    )
+    coarsened = _make(arrangement, application, tensors, f"flagship_fallback_{case}")
+    monkeypatch.setenv(ENVIRONMENT_VARIABLE, "0")
+    plain = _make(arrangement, application, tensors, f"flagship_plain_{case}")
+    x = torch.randn((100, width), device=device)
+    weight = torch.randn((2 * width,), device=device)
+    bias = torch.randn_like(weight)
+
+    def outcome(kernel):
+        out = torch.full_like(x, float("nan"))
+        try:
+            if case == "rms":
+                kernel(x, weight, out, width)
+            else:
+                kernel(x, weight, bias, out, width)
+        except ValueError as error:
+            return str(error)
+        return out
+
+    expected = outcome(plain)
+    monkeypatch.delenv(ENVIRONMENT_VARIABLE)
+    actual = outcome(coarsened)
+    if isinstance(expected, torch.Tensor):
+        torch.testing.assert_close(actual, expected, equal_nan=True)
+    else:
+        assert actual == expected
 
 
 @pytest.mark.parametrize("device", get_available_devices())

@@ -191,6 +191,37 @@ class GroupReductionRows(Pass):
         if reason is None and launch_checked_sizes:
             schedule["row_group"]["launch_checked_sizes"] = True
 
+            # A tiled 1D vector expanded across rows reads its first tile for
+            # every row. Validate both its width and outer row domain at launch.
+            row_tensor = next(
+                (
+                    tensor
+                    for tensor in context.tensors
+                    if tuple(tensor.attrs.get("layout_operations") or ()) == ("tile",)
+                    and tensor.attrs.get("source_ndim") == 2
+                ),
+                None,
+            )
+            if row_tensor is not None:
+                for tensor in context.tensors:
+                    if tuple(tensor.attrs.get("layout_operations") or ()) != (
+                        "expand",
+                        "tile",
+                    ):
+                        continue
+                    source = tuple(map(str, tensor.attrs.get("source_shape", ())))
+                    row_source = tuple(
+                        map(str, row_tensor.attrs.get("source_shape", ()))
+                    )
+                    if len(source) == 1 and len(row_source) == 2:
+                        size_constraints.append(((source[0],), (row_source[1],)))
+                        size_constraints.append(
+                            (
+                                (tensor.layout.view_shape[0].render(),),
+                                (row_tensor.layout.view_shape[0].render(),),
+                            )
+                        )
+
             if size_constraints:
                 # Checked at every launch with the other row-group constraints.
                 schedule["row_group"]["program_constraints"] = tuple(

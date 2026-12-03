@@ -240,7 +240,7 @@ def _uniformly_coarsened(module, rows, extent):
                 return False
 
             arranged += 1
-        elif operations != ("expand", "tile") or (
+        elif operations not in {("expand", "tile"), ("tile", "expand")} or (
             attrs.get("source_ndim") != 1 or shape != (str(extent),)
         ):
             return False
