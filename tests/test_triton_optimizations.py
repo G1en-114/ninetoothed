@@ -49,6 +49,24 @@ def test_zero_terms_keep_block_shape_and_broadcasting():
     exec(source, scope)
     torch.testing.assert_close(scope["result"], torch.zeros((5, 5), dtype=torch.int32))
     assert _optimize("result = 0 * offsets") == "result = 0 * offsets"
+    assert _optimize("result = offsets - offsets") == "result = offsets - offsets"
+
+
+def test_integer_offsets_and_tile_bound_require_complete_guards():
+    assert (
+        ast.unparse(
+            ast.parse(_optimize("result = (index - (B - 1) - 1 + B - 1) // B + 1"))
+        )
+        == "result = (index - 1) // B + 1"
+    )
+    bound = "(index // B < (end - 1) // B + 1)"
+    for guards in ("(index < end)", "(index >= 0)"):
+        assert bound in _optimize(f"result = {guards} & {bound}")
+    source = _optimize(f"result = (index < end) & (index >= 0) & {bound}")
+    assert "index // B <" not in source
+    assert "0 < 1" not in _optimize("result = (0 < 1) & (index < end)")
+    assert "0 < 1" in _optimize("result = (0 < 1)")
+    assert "0 < 1" in _optimize("result = (0 < 1) & (1 > 0)")
 
 
 @pytest.mark.parametrize("divisor", ("unknown_tile", "0", "-2", "2.0", "2147483648"))
@@ -88,6 +106,34 @@ def test_load_cse_handles_embedded_calls_and_runs_once_per_straight_line_block()
     assert source.count("tl.load(") == 1
     assert "_nt_load_1 = tl.load(" in source
     assert source.count("_nt_load_1") == 4
+
+
+def test_load_cse_crosses_pure_math_and_helpers():
+    load = "tl.load(ptr + index, mask=valid, other=0)"
+    source = _optimize(
+        f"before = {load}\n"
+        "middle = tl.exp(_nt_exp_input(before)) + tl.math.sqrt(before) + libdevice.tanh(before)\n"
+        f"after = {load}\n"
+    )
+    assert source.count("tl.load(") == 1
+
+
+@pytest.mark.parametrize(
+    "barrier",
+    (
+        "tl.store(alias, before)",
+        "tl.atomic_add(alias, before)",
+        "tl.rand(1)",
+        "unknown(before)",
+        "index = index + 1",
+    ),
+)
+def test_pure_math_does_not_hide_effect_barriers(barrier):
+    load = "tl.load(ptr + index)"
+    source = _optimize(
+        f"before = {load}\nvalue = tl.exp(before)\neffect = {barrier}\nafter = {load}"
+    )
+    assert source.count("tl.load(") == 2
 
 
 @pytest.mark.parametrize(
@@ -180,6 +226,10 @@ def _clamp_where(x, out):
     out = ntl.where(lower > 1.0, 1.0, lower)  # noqa: F841
 
 
+def _silu(x, out):
+    out = x / (1 + ntl.exp(-x))  # noqa: F841
+
+
 def _compile(application, count, profile):
     return DEFAULT_COMPILER.compile(
         CompileRequest(
@@ -196,14 +246,22 @@ def _compile(application, count, profile):
 @pytest.mark.parametrize("profile", ("generic", "ascend-910b4"))
 @pytest.mark.parametrize(
     ("application", "count", "divisions", "loads"),
-    ((_abs, 2, 9, 2), (_add, 3, 13, 4), (_clamp, 2, 9, 2), (_clamp_where, 2, 9, 2)),
+    (
+        (_abs, 2, 1, 2),
+        (_add, 3, 1, 4),
+        (_clamp, 2, 1, 2),
+        (_clamp_where, 2, 1, 2),
+        (_silu, 2, 1, 2),
+    ),
 )
 def test_pointwise_source_simplifies_tiled_index_and_loads(
     profile, application, count, divisions, loads
 ):
     source = _compile(application, count, profile).artifact.primary_source
     kernel = next(
-        node for node in ast.parse(source).body if isinstance(node, ast.FunctionDef)
+        node
+        for node in ast.parse(source).body
+        if isinstance(node, ast.FunctionDef) and node.name.endswith("_kernel")
     )
     body = ast.unparse(kernel)
     assert body.count("tl.load(") == loads

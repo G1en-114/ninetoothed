@@ -538,5 +538,5 @@ def test_broadcast_load_pointer_matches_reduction_mask():
     )
     load = compilation.artifact.primary_source.split("tl.load(x +", 1)[1]
     pointer, masked_load = load.split(", mask=", 1)
-    assert "0 * (offsets)" in pointer
+    assert "0 * offsets" in pointer
     assert "offsets" in masked_load.split(", other=", 1)[0]

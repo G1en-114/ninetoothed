@@ -1,6 +1,7 @@
 """Conservative optimizations for emitted Triton kernel bodies."""
 
 import ast
+import operator as operators
 from dataclasses import dataclass, field
 from itertools import accumulate
 
@@ -175,6 +176,88 @@ class _IndexSimplifier(ast.NodeTransformer):
             and _same(node.comparators[0], coordinate.right)
         )
 
+    def _tile_upper_bound(self, clause, clauses, nonnegative):
+        if not isinstance(clause, ast.Compare) or len(clause.ops) != 1:
+            return False
+        if not isinstance(clause.ops[0], ast.Lt):
+            return False
+        coordinate = clause.left
+        upper = clause.comparators[0]
+        if not (
+            _binary(coordinate, ast.FloorDiv)
+            and self._positive_tile(coordinate.right)
+            and ast.dump(coordinate.left) in nonnegative
+            and _binary(upper, ast.Add)
+            and _integer(upper.right, 1)
+            and _binary(upper.left, ast.FloorDiv)
+            and _same(upper.left.right, coordinate.right)
+            and _binary(upper.left.left, ast.Sub)
+            and _integer(upper.left.left.right, 1)
+        ):
+            return False
+        size = upper.left.left.left
+        return any(
+            isinstance(guard, ast.Compare)
+            and len(guard.ops) == 1
+            and isinstance(guard.ops[0], ast.Lt)
+            and _same(guard.left, coordinate.left)
+            and _same(guard.comparators[0], size)
+            for guard in clauses
+        )
+
+    def _linear(self, node):
+        """Cancel scalar tile names and constants, retaining every vector term."""
+        if not isinstance(node.op, (ast.Add, ast.Sub)) or not self._index(node):
+            return node
+        terms = []
+
+        def collect(part, sign):
+            if _binary(part, ast.Add):
+                collect(part.left, sign)
+                collect(part.right, sign)
+            elif _binary(part, ast.Sub):
+                collect(part.left, sign)
+                collect(part.right, -sign)
+            else:
+                terms.append((sign, part))
+
+        collect(node, 1)
+        constant = sum(
+            sign * part.value
+            for sign, part in terms
+            if isinstance(part, ast.Constant) and type(part.value) is int
+        )
+        scalar_counts = {}
+        for sign, part in terms:
+            if isinstance(part, ast.Name) and part.id in self.positive_tiles:
+                scalar_counts[part.id] = scalar_counts.get(part.id, 0) + sign
+        kept = []
+        for sign, part in terms:
+            if isinstance(part, ast.Constant) and type(part.value) is int:
+                continue
+            if isinstance(part, ast.Name) and part.id in scalar_counts:
+                count = scalar_counts[part.id]
+                if count == 0 or count * sign < 0:
+                    continue
+                scalar_counts[part.id] -= sign
+            kept.append((sign, part))
+        if constant:
+            kept.append((1 if constant > 0 else -1, ast.Constant(abs(constant))))
+        if not kept:
+            # A vector expression can never be replaced with a scalar zero.
+            return (
+                node
+                if any(not isinstance(part, ast.Constant) for _, part in terms)
+                else ast.Constant(0)
+            )
+        sign, first = kept[0]
+        result = first if sign > 0 else ast.UnaryOp(op=ast.USub(), operand=first)
+        for sign, part in kept[1:]:
+            result = ast.BinOp(
+                left=result, op=ast.Add() if sign > 0 else ast.Sub(), right=part
+            )
+        return result if ast.dump(result) != ast.dump(node) else node
+
     def _mask(self, node):
         if _same(node.left, node.right) and _pure_expression(
             node.left, allow_load=False
@@ -200,8 +283,47 @@ class _IndexSimplifier(ast.NodeTransformer):
         }
         kept = {}
         for clause in clauses:
-            if not self._implied_bound(clause, nonnegative):
+            if not (
+                self._implied_bound(clause, nonnegative)
+                or self._tile_upper_bound(clause, clauses, nonnegative)
+            ):
                 kept.setdefault(ast.dump(clause), clause)
+
+        if any(
+            not (
+                isinstance(clause, ast.Compare)
+                and isinstance(clause.left, ast.Constant)
+                and isinstance(clause.comparators[0], ast.Constant)
+            )
+            for clause in kept.values()
+        ):
+            for key, clause in tuple(kept.items()):
+                if (
+                    isinstance(clause, ast.Compare)
+                    and len(clause.ops) == 1
+                    and isinstance(clause.left, ast.Constant)
+                    and isinstance(clause.comparators[0], ast.Constant)
+                    and type(clause.left.value) is int
+                    and type(clause.comparators[0].value) is int
+                    and type(clause.ops[0])
+                    in {
+                        ast.Lt: operators.lt,
+                        ast.LtE: operators.le,
+                        ast.Gt: operators.gt,
+                        ast.GtE: operators.ge,
+                        ast.Eq: operators.eq,
+                    }
+                    and {
+                        ast.Lt: operators.lt,
+                        ast.LtE: operators.le,
+                        ast.Gt: operators.gt,
+                        ast.GtE: operators.ge,
+                        ast.Eq: operators.eq,
+                    }[type(clause.ops[0])](
+                        clause.left.value, clause.comparators[0].value
+                    )
+                ):
+                    del kept[key]
 
         if len(kept) == len(clauses):
             return node
@@ -219,7 +341,10 @@ class _IndexSimplifier(ast.NodeTransformer):
             replacement = self.visit(replacement)
         else:
             self.generic_visit(node)
-            replacement = self._simplify(node)
+            replacement = (
+                self._roundtrip(node) if isinstance(node.op, ast.Add) else None
+            )
+            replacement = replacement or self._simplify(node)
 
         if replacement is not node:
             self.edits[first_edit:] = [_edit(node, f"({ast.unparse(replacement)})")]
@@ -228,6 +353,11 @@ class _IndexSimplifier(ast.NodeTransformer):
     def _simplify(self, node):
         if isinstance(node.op, ast.BitAnd):
             return self._mask(node)
+
+        if isinstance(node.op, (ast.Add, ast.Sub)):
+            linear = self._linear(node)
+            if linear is not node:
+                return linear
 
         for operator, identity in ((ast.Add, 0), (ast.Mult, 1), (ast.FloorDiv, 1)):
             if isinstance(node.op, operator):
@@ -264,6 +394,22 @@ _PURE_INTRINSICS = frozenset(
         "cast",
         "cdiv",
         "full",
+        "exp",
+        "exp2",
+        "log",
+        "log2",
+        "sqrt",
+        "rsqrt",
+        "sigmoid",
+        "sin",
+        "cos",
+        "erf",
+        "floor",
+        "ceil",
+        "sum",
+        "max",
+        "min",
+        "dot",
         "maximum",
         "minimum",
         "num_programs",
@@ -271,6 +417,54 @@ _PURE_INTRINSICS = frozenset(
         "where",
     }
 )
+
+_PURE_HELPERS = frozenset({"_nt_exp_input", "_nt_cast_like", "_nt_reduction_identity"})
+_PURE_MATH = frozenset(
+    {
+        "abs",
+        "acos",
+        "asin",
+        "atan",
+        "atan2",
+        "ceil",
+        "cos",
+        "cosh",
+        "erf",
+        "exp",
+        "exp2",
+        "expm1",
+        "floor",
+        "fma",
+        "log",
+        "log2",
+        "log1p",
+        "pow",
+        "round",
+        "rsqrt",
+        "sin",
+        "sinh",
+        "sqrt",
+        "tanh",
+    }
+)
+
+
+def _pure_call(node):
+    if isinstance(node, ast.Name):
+        return node.id in _PURE_HELPERS
+    if _tl_intrinsic(node) in _PURE_INTRINSICS:
+        return True
+    if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Attribute):
+        parent = node.value
+        if isinstance(parent.value, ast.Name):
+            if parent.value.id == "tl" and parent.attr == "math":
+                return node.attr in _PURE_MATH
+    return (
+        isinstance(node, ast.Attribute)
+        and isinstance(node.value, ast.Name)
+        and node.value.id == "libdevice"
+        and node.attr in _PURE_MATH
+    )
 
 
 def _is_plain_load(node):
@@ -290,7 +484,7 @@ def _pure_expression(expression, *, allow_load):
         if isinstance(node, ast.Call):
             intrinsic = _tl_intrinsic(node.func)
 
-            if intrinsic not in _PURE_INTRINSICS and not (
+            if not _pure_call(node.func) and not (
                 intrinsic == "load" and allow_load and _is_plain_load(node)
             ):
                 return False
