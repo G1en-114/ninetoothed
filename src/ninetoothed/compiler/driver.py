@@ -876,6 +876,9 @@ def _triton_layout_transfer_candidates(
 ) -> tuple[Mapping[str, Any], ...]:
     schedule_candidates = tuple(metadata.get("ssa_schedule_candidates", ()))
     layout_transfer = dict(metadata.get("layout_transfer", {}))
+    optimized_warps = (
+        metadata.get("ssa_optimization", {}).get("schedule", {}).get("num_warps")
+    )
 
     if not schedule_candidates:
         schedule_candidates = (
@@ -900,7 +903,9 @@ def _triton_layout_transfer_candidates(
 
         warps = _configuration_values(
             request.num_warps,
-            candidate_schedule.get("num_warps"),
+            optimized_warps
+            if optimized_warps is not None
+            else candidate_schedule.get("num_warps"),
             default=4,
         )
         stages = _configuration_values(

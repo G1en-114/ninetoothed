@@ -594,7 +594,14 @@ def create_default_platform_registry() -> PlatformRegistry:
                 "cuda": {
                     "arch": "native",
                     "wmma": False,
-                }
+                },
+                "triton_num_warps": {
+                    "elementwise-grid": {
+                        "warps": 1,
+                        "max_input_tensors": 3,
+                        "require_no_loop_indexed_loads": True,
+                    }
+                },
             },
         ),
         PlatformProfile(

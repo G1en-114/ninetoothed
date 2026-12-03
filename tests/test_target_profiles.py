@@ -4,6 +4,9 @@ import ninetoothed.language as ntl
 from ninetoothed import Symbol, Tensor
 from ninetoothed.backends.core import Target
 from ninetoothed.compiler import DEFAULT_COMPILER, CompileRequest
+from ninetoothed.frontend.python import from_source
+from ninetoothed.ir import TensorSpec
+from ninetoothed.ir.module import FrontendModule
 from ninetoothed.targets import (
     PlatformProfile,
     PlatformRegistry,
@@ -311,6 +314,193 @@ def compiler_registry(monkeypatch):
     )
 
     return registry
+
+
+def _warp_frontend(body, specs):
+    source = f"def warp_test({', '.join(name for name, _, _ in specs)}):\n{body}\n"
+    tensors = tuple(
+        TensorSpec(
+            ndim=len(shape),
+            shape=shape,
+            dtype=dtype,
+            name=name,
+            attrs={
+                "source_shape": shape,
+                "source_strides": (shape[1], "1") if len(shape) == 2 else ("1",),
+                "source_dtype": dtype,
+            },
+        )
+        for name, shape, dtype in specs
+    )
+    return FrontendModule(
+        name="warp_test",
+        tensors=tensors,
+        program=from_source(source, tensors, kind="warp_test", strict=True),
+        symbols=(),
+    )
+
+
+def _compile_warps(platform, frontend, *, pass_warps=None, request_warps=None):
+    return DEFAULT_COMPILER.compile(
+        CompileRequest(
+            frontend=frontend,
+            backend="triton",
+            platform=platform,
+            num_warps=request_warps,
+            pass_options=None
+            if pass_warps is None
+            else {
+                "ssa.triton.optimize_schedule": {"schedule": {"num_warps": pass_warps}}
+            },
+        )
+    )
+
+
+def _pointwise_warp_frontend(input_count):
+    inputs = ("first", "second", "third", "fourth", "fifth")
+    expression = " + ".join(("first", *inputs[:input_count], "1"))
+    specs = tuple((name, ("64",), "float32") for name in (*inputs, "out"))
+    return _warp_frontend(f"    out = {expression}", specs)
+
+
+@pytest.mark.parametrize(
+    ("platform", "inputs", "expected"),
+    (
+        ("metax-c550", 1, 1),
+        ("metax-c550", 2, 1),
+        ("metax-c550", 3, 1),
+        ("metax-c550", 4, 4),
+        ("metax-c550", 5, 4),
+        ("generic", 1, 4),
+        ("nvidia-a100", 2, 4),
+        ("nvidia-h100", 3, 4),
+    ),
+)
+def test_elementwise_profile_warps_count_distinct_tensor_reads(
+    platform, inputs, expected
+):
+    compilation = _compile_warps(platform, _pointwise_warp_frontend(inputs))
+    assert (
+        compilation.artifact.metadata["ssa_schedule"]["granularity"]
+        == "elementwise-grid"
+    )
+    assert {
+        candidate["num_warps"]
+        for candidate in compilation.launch_plan.tuning_candidates
+    } == {expected}
+
+
+@pytest.mark.parametrize(("address", "expected"), (("cursor", 4), ("0", 1)))
+@pytest.mark.parametrize(
+    "load", ("table.source[{}]", "ntl.load(table.source.data_ptr() + {})")
+)
+def test_elementwise_profile_warps_distinguish_loop_addresses(address, expected, load):
+    frontend = _warp_frontend(
+        "    cursor = out.offsets(0)\n"
+        "    for step in range(3):\n"
+        f"        cursor = {load.format(address)} + out.offsets(0) + step\n"
+        "    out = cursor + 1",
+        (("table", ("64",), "int32"), ("out", ("64",), "int32")),
+    )
+    compilation = _compile_warps("metax-c550", frontend)
+    assert (
+        compilation.artifact.metadata["ssa_schedule"]["granularity"]
+        == "elementwise-grid"
+    )
+    assert {
+        candidate["num_warps"]
+        for candidate in compilation.launch_plan.tuning_candidates
+    } == {expected}
+
+
+@pytest.mark.parametrize(
+    ("pass_warps", "request_warps", "expected"), ((2, None, 2), (2, 8, 8))
+)
+def test_elementwise_explicit_warps_override_profile(
+    pass_warps, request_warps, expected
+):
+    compilation = _compile_warps(
+        "metax-c550",
+        _pointwise_warp_frontend(1),
+        pass_warps=pass_warps,
+        request_warps=request_warps,
+    )
+    assert {
+        candidate["num_warps"]
+        for candidate in compilation.launch_plan.tuning_candidates
+    } == {expected}
+
+
+@pytest.mark.parametrize(
+    ("policy", "error"),
+    (
+        (3, "powers of two"),
+        ((1, 3), "powers of two"),
+        (True, "powers of two"),
+        ((), "powers of two"),
+        ({"warps": 3}, "powers of two"),
+        ({"warps": True}, "powers of two"),
+        ({"warps": 2.0}, "powers of two"),
+        ({"warps": 1, "max_input_tensors": True}, "max_input_tensors"),
+        ({"warps": 1, "max_input_tensors": -1}, "max_input_tensors"),
+        ({"warps": 1, "max_input_tensors": 3.0}, "max_input_tensors"),
+        ({"warps": 1, "max_input_tensors": None}, "max_input_tensors"),
+        (
+            {"warps": 1, "require_no_loop_indexed_loads": 1},
+            "require_no_loop_indexed_loads",
+        ),
+        ({"warps": 1, "unknown": 0}, "known keys"),
+        ({"max_input_tensors": 3}, "specify `warps`"),
+    ),
+)
+def test_triton_profile_rejects_invalid_warp_policy(compiler_registry, policy, error):
+    profile = PlatformProfile(
+        name="invalid-warps",
+        backend_modes={"triton": frozenset({"jit"})},
+        metadata={"triton_num_warps": {"elementwise-grid": policy}},
+    )
+    compiler_registry.register(profile)
+    with pytest.raises(ValueError, match=f"triton_num_warps.*{error}"):
+        _compile_warps(profile.name, _pointwise_warp_frontend(1))
+
+
+@pytest.mark.parametrize(
+    ("profile_warps", "pass_warps", "request_warps", "expected"),
+    (
+        (None, None, None, (4, 8)),
+        (2, None, None, (2, 2)),
+        ((2, 4), None, None, (2, 4, 2, 4)),
+        (2, 4, None, (4, 4)),
+        (2, 4, 8, (8, 8)),
+    ),
+)
+def test_tiled_transpose_warp_overrides_reach_launch_candidates(
+    compiler_registry, profile_warps, pass_warps, request_warps, expected
+):
+    profile = PlatformProfile(
+        name="transpose-warps",
+        backend_modes={"triton": frozenset({"jit"})},
+        metadata={}
+        if profile_warps is None
+        else {"triton_num_warps": {"layout-transfer": profile_warps}},
+    )
+    compiler_registry.register(profile)
+    frontend = _warp_frontend(
+        "    out = tensor.T",
+        (("tensor", ("64", "128"), "float32"), ("out", ("128", "64"), "float32")),
+    )
+    compilation = _compile_warps(
+        profile.name, frontend, pass_warps=pass_warps, request_warps=request_warps
+    )
+
+    assert compilation.artifact.metadata["layout_transfer"]["requires_tiling"]
+    assert (
+        tuple(
+            candidate["num_warps"]
+            for candidate in compilation.launch_plan.tuning_candidates
+        )
+        == expected
+    )
 
 
 def test_native_cuda_profile_binds_vendor_toolchain(compiler_registry):
