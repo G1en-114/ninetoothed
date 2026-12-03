@@ -28,6 +28,7 @@ if TYPE_CHECKING:
 
 class TritonBackend(Backend):
     name = Target.TRITON
+    supported_options = frozenset({"triton_group_size_m"})
     capability = Capability(
         name=name,
         emits_source=True,

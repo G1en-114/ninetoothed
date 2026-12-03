@@ -586,6 +586,19 @@ class TritonTarget(EmitterTarget):
         body = common.rewrite_index_math(context.body, c_style=False)
         target_metadata = _target_metadata(kernel)
         grid_limit = target_metadata.get("triton_grid_limit")
+        group_size_m = kernel.compiler_options.get("backend_options", {}).get(
+            "triton_group_size_m", target_metadata.get("triton_group_size_m", 8)
+        )
+
+        if type(group_size_m) is not int or group_size_m <= 0:
+            raise ValueError("Triton group_size_m must be a positive integer.")
+
+        schedule = kernel.ssa.metadata.get("schedule", {}) if kernel.ssa else {}
+        swizzle = (
+            schedule.get("granularity") == "blocked-linalg"
+            and len(context.outer_axes) >= 2
+            and group_size_m > 1
+        )
         block_size = int(target_metadata.get("triton_block_size", 256))
 
         if block_size < 1 or block_size & (block_size - 1):
@@ -669,6 +682,34 @@ class TritonTarget(EmitterTarget):
         program_id = (
             "ninetoothed_program_id" if uses_grid_stride_loop else "tl.program_id(0)"
         )
+        swizzle_setup = ""
+
+        if swizzle:
+            num_pid_m, num_pid_n = (
+                replace_symbols(
+                    str(axis),
+                    {f"_ninetoothed_{name.lower()}": name for name, _ in private_meta},
+                )
+                for axis in context.outer_axes[-2:]
+            )
+            swizzle_setup = (
+                f"nt_num_pid_m = tl.maximum({num_pid_m}, 1)\n"
+                f"nt_num_pid_n = tl.maximum({num_pid_n}, 1)\n"
+                "nt_pid_2d_total = nt_num_pid_m * nt_num_pid_n\n"
+                f"nt_pid_2d = {program_id} % nt_pid_2d_total\n"
+                "nt_batch = " + program_id + " // nt_pid_2d_total\n"
+                f"nt_num_pid_in_group = {group_size_m} * nt_num_pid_n\n"
+                "nt_group_id = nt_pid_2d // nt_num_pid_in_group\n"
+                f"nt_first_pid_m = nt_group_id * {group_size_m}\n"
+                f"nt_group_size_m = tl.minimum(nt_num_pid_m - nt_first_pid_m, {group_size_m})\n"
+                "nt_pid_in_group = nt_pid_2d % nt_num_pid_in_group\n"
+                "nt_pid_m = nt_first_pid_m + nt_pid_in_group % nt_group_size_m\n"
+                "nt_pid_n = nt_pid_in_group // nt_group_size_m\n"
+                "nt_swizzled_pid = nt_batch * nt_pid_2d_total + "
+                "nt_pid_m * nt_num_pid_n + nt_pid_n\n"
+            )
+            body = body.replace("tl.program_id(0)", "nt_swizzled_pid")
+            program_id = "nt_swizzled_pid"
 
         if context.block_program:
             block = "1"
@@ -704,6 +745,7 @@ class TritonTarget(EmitterTarget):
         )
 
         if uses_grid_stride_loop:
+            loop_program_id = "ninetoothed_program_id"
             logical_total = (
                 context.grid_total
                 if has_explicit_program_grid
@@ -718,11 +760,17 @@ class TritonTarget(EmitterTarget):
                 if has_explicit_program_grid
                 else f"tl.cdiv({kernel_grid_total}, BLOCK)"
             )
-            body = _grid_stride_body(body, program_id)
+            body = _grid_stride_body(body, loop_program_id)
+            loop_swizzle = (
+                common.indent_block(swizzle_setup, "    ") + "\n"
+                if swizzle_setup
+                else ""
+            )
 
             kernel_body = (
-                f"for {program_id} in tl.range(tl.program_id(0), "
+                f"for {loop_program_id} in tl.range(tl.program_id(0), "
                 f"{kernel_logical_total}, tl.num_programs(0)):\n"
+                f"{loop_swizzle}"
                 f"    offsets = {offsets}\n"
                 f"    {self.index_name} = offsets\n"
                 f"    mask = {mask}\n"
@@ -742,7 +790,7 @@ class TritonTarget(EmitterTarget):
 
         if not uses_grid_stride_loop:
             kernel_body = (
-                f"offsets = {offsets}\n"
+                f"{swizzle_setup}offsets = {offsets}\n"
                 f"{self.index_name} = offsets\n"
                 f"mask = {mask}\n"
                 f"{body}"

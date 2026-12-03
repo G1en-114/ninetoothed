@@ -702,6 +702,28 @@ def target_backend_options(
     """Bind backend toolchain options to an explicit concrete target."""
     normalized = dict(options)
 
+    if target.backend == Target.TRITON:
+        group_size = normalized.get("triton_group_size_m")
+
+        if group_size is None:
+            group_size = os.environ.get("NINETOOTHED_TRITON_GROUP_SIZE_M")
+
+        if group_size is None:
+            group_size = target.platform.metadata.get("triton_group_size_m", 8)
+
+        if isinstance(group_size, str):
+            try:
+                group_size = int(group_size)
+            except ValueError as error:
+                raise ValueError(
+                    "Triton group_size_m must be a positive integer."
+                ) from error
+
+        if type(group_size) is not int or group_size <= 0:
+            raise ValueError("Triton group_size_m must be a positive integer.")
+
+        normalized["triton_group_size_m"] = group_size
+
     if target.backend == Target.ASCENDC and "max_blocks" not in normalized:
         blocks = os.environ.get("NINETOOTHED_ASCENDC_MAX_BLOCKS")
 
