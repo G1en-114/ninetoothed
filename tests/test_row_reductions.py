@@ -169,6 +169,15 @@ def test_native_row_group_requires_proof_for_dynamic_residual_shape(backend):
     assert not group["enabled"]
 
 
+def test_explicit_row_group_keeps_padded_other_rejection():
+    request = _request(rows=4, width=16)
+    tensors = list(request.tensors)
+    tensors[0] = Tensor(shape=(5, 16), dtype="float32", other=float("-inf"))
+    compilation = DEFAULT_COMPILER.compile(replace(request, tensors=tuple(tensors)))
+
+    assert not compilation.artifact.metadata["ssa_schedule"]["row_group"]["enabled"]
+
+
 @pytest.mark.parametrize("caller", ("torch", "cuda"))
 @pytest.mark.parametrize("option_source", ("request", "spec", "mapping"))
 def test_explicit_pipeline_cannot_claim_launch_checked_sizes(caller, option_source):

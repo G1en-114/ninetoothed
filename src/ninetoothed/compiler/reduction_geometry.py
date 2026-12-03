@@ -10,7 +10,7 @@ from ninetoothed.compiler.effects import (
 
 
 def reduction_inputs_share_domain(
-    operations, value_types, tensors, *, size_constraints=None
+    operations, value_types, tensors, *, size_constraints=None, allow_padded_other=False
 ):
     """Prove matching source-bound domains for regular, single-level tiles.
 
@@ -21,7 +21,9 @@ def reduction_inputs_share_domain(
     ``((size,), (reference,))`` equalities that this relies on are appended
     to it.  Only a caller that checks them at every launch, with a fallback
     for launches that violate them, may pass the list; tensors the proof
-    never reaches, such as the outputs, are left out.
+    never reaches, such as the outputs, are left out. ``allow_padded_other``
+    is reserved for checked row coarsening: row-axis reductions cannot mix
+    padding lanes with valid rows, and the terminal store masks padding rows.
     """
     inputs = {tensor.name: tensor for tensor in tensors}
     producers = {value.name: op for op in operations for value in op.results}
@@ -61,9 +63,12 @@ def reduction_inputs_share_domain(
             if attrs.get("source_ndim", tensor.ndim) == 0:
                 return frozenset()
 
-            if attrs.get("other") is not None and tuple(
-                map(str, attrs.get("source_shape", ()))
-            ) != tuple(map(str, attrs.get("application_shape", tensor.shape))):
+            if (
+                not allow_padded_other
+                and attrs.get("other") is not None
+                and tuple(map(str, attrs.get("source_shape", ())))
+                != tuple(map(str, attrs.get("application_shape", tensor.shape)))
+            ):
                 return None
 
             layout = tensor.layout

@@ -148,6 +148,12 @@ class GroupReductionRows(Pass):
             "target_shape",
         }:
             reason = "requires one terminal whole-output store"
+        elif any(
+            op.attrs.get("axis") != 1
+            for op in operations
+            if op.opcode.startswith("reduce.")
+        ):
+            reason = "requires reductions along the row axis"
         else:
             values = {value.name: value for value in program.inputs}
             values.update((v.name, v) for op in operations for v in op.results)
@@ -177,6 +183,7 @@ class GroupReductionRows(Pass):
                 {name: value.type for name, value in values.items()},
                 context.tensors,
                 size_constraints=size_constraints,
+                allow_padded_other=launch_checked_sizes,
             ):
                 reason = (
                     "requires matching reduction input domains without broadcasting"

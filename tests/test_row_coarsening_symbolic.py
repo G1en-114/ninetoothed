@@ -49,6 +49,101 @@ def _row_softmax(x, out):
     out = numerator / ntl.sum(numerator, axis=1)[:, None]  # noqa: F841
 
 
+def _row_log_softmax(x, out):
+    value = x.to(ntl.float32)
+    maximum = ntl.max(value, axis=1)
+    shifted = value - maximum[:, None]
+    out = shifted - ntl.log(ntl.sum(ntl.exp(shifted), axis=1))[:, None]  # noqa: F841
+
+
+def _row_logsumexp(x, out):
+    value = x.to(ntl.float32)
+    maximum = ntl.max(value, axis=1)
+    out = maximum + ntl.log(  # noqa: F841
+        ntl.sum(ntl.exp(value - maximum[:, None]), axis=1)
+    )
+
+
+PADDED_CASES = {
+    "softmax": (_full_row_arrangement, _row_softmax, Tensor(2)),
+    "log_softmax": (_full_row_arrangement, _row_log_softmax, Tensor(2)),
+    "logsumexp": (_per_row_arrangement, _row_logsumexp, Tensor(1)),
+}
+
+
+@pytest.mark.parametrize("case", PADDED_CASES)
+@pytest.mark.parametrize("static", (False, True))
+def test_padded_other_coarsens_only_with_checked_launches(case, static):
+    arrangement, application, output = PADDED_CASES[case]
+
+    if static:
+
+        def static_arrangement(x, out):
+            return x.tile((1, 32)), out.tile((1, 32) if output.ndim == 2 else (1,))
+
+        arrangement = static_arrangement
+
+    compilation = _compile(
+        arrangement, application, (Tensor(2, other=float("-inf")), output)
+    )
+
+    if not static:
+        assert compilation.row_width_specialization is not None
+        compilation = compile_width_specialization(
+            compilation.row_width_specialization, 32
+        )
+
+    assert compilation.artifact.metadata["row_coarsening"] == {"rows": 32}
+    assert compilation.uncoarsened is not None
+    source = compilation.artifact.primary_source
+    assert "other=-float('inf')" in source
+    assert "tl.store(" in source and "mask=" in source
+
+
+@pytest.mark.parametrize("case", PADDED_CASES)
+@pytest.mark.parametrize("device", get_available_devices())
+@pytest.mark.parametrize("dtype", (torch.float32, torch.float16))
+@pytest.mark.parametrize("rows", (1, 3, 63, 64, 1000))
+@pytest.mark.parametrize("width", (16, 32, 64, 256, 48, 4096))
+def test_padded_other_launches_match_torch(case, device, dtype, rows, width):
+    arrangement, application, output = PADDED_CASES[case]
+    kernel = ninetoothed.make(
+        arrangement,
+        application,
+        (Tensor(2, other=float("-inf")), output),
+        max_num_configs=1,
+        kernel_name=f"padded_row_{case}",
+    )
+    x = torch.randn((rows, width), device=device, dtype=dtype)
+    x[0, 0] = float("-inf")
+    x[-1, -1] = 1e4
+
+    if rows > 1:
+        x[1, 0] = -1e4
+
+    shape = (rows,) if case == "logsumexp" else (rows, width)
+    out = torch.full(shape, float("nan"), device=device, dtype=dtype)
+
+    kernel(x, out)
+
+    if case == "softmax":
+        expected = x.float().softmax(dim=1)
+    elif case == "log_softmax":
+        expected = x.float().log_softmax(dim=1)
+    else:
+        expected = x.float().logsumexp(dim=1)
+
+    torch.testing.assert_close(out, expected.to(dtype), atol=0.02, rtol=0.02)
+    variants = _variants(kernel)
+
+    if width in (16, 32, 64, 256):
+        assert variants[width]._compilation.artifact.metadata["row_coarsening"] == {
+            "rows": min(64, 1024 // width)
+        }
+    else:
+        assert width not in variants
+
+
 CASES = {
     "sum": (_per_row_arrangement, _row_sum, (Tensor(2), Tensor(1))),
     "max_keepdim": (_keepdim_arrangement, _row_max_keepdim, (Tensor(2), Tensor(2))),
