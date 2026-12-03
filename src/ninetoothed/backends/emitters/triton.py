@@ -1,5 +1,6 @@
 """Triton syntax hooks for the common SSA emitter."""
 
+import ast
 import keyword
 import math
 import re
@@ -50,6 +51,26 @@ def _target_metadata(kernel: Kernel) -> dict[str, Any]:
     profile = dict(target.get("profile", {}))
 
     return dict(profile.get("metadata", {}))
+
+
+def _grid_stride_body(body: str, program_id: str) -> str:
+    body = body.replace("tl.program_id(0)", program_id)
+
+    for node in ast.walk(ast.parse(body)):
+        if isinstance(node, ast.Return):
+            raise ValueError("Triton grid-stride loops cannot wrap kernel returns.")
+
+        if (
+            isinstance(node, ast.Attribute)
+            and isinstance(node.value, ast.Name)
+            and node.value.id == "tl"
+            and node.attr in {"program_id", "num_programs"}
+        ):
+            raise ValueError(
+                "Triton grid-stride loops require only tl.program_id(0) in the kernel body."
+            )
+
+    return body
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -621,10 +642,7 @@ class TritonTarget(EmitterTarget):
         has_explicit_program_grid = bool(
             context.vector_program or context.block_program or context.scalar_program
         )
-        uses_grid_stride_loop = grid_limit is not None and (
-            not has_explicit_program_grid
-            or schedule.get("granularity") == "layout-transfer"
-        )
+        uses_grid_stride_loop = grid_limit is not None
         program_id = (
             "ninetoothed_program_id" if uses_grid_stride_loop else "tl.program_id(0)"
         )
@@ -677,7 +695,7 @@ class TritonTarget(EmitterTarget):
                 if has_explicit_program_grid
                 else f"tl.cdiv({kernel_grid_total}, BLOCK)"
             )
-            body = body.replace("tl.program_id(0)", program_id)
+            body = _grid_stride_body(body, program_id)
 
             kernel_body = (
                 f"for {program_id} in tl.range(tl.program_id(0), "
