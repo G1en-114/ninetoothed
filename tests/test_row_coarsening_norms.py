@@ -19,6 +19,7 @@ EPS = 1e-5
 
 def _rms_arrangement(x, weight, out, width):
     weight = weight[None, :].expand((x.shape[0], -1))
+
     return (
         x.tile((1, width.value)),
         weight.tile((1, width.value)),
@@ -35,6 +36,7 @@ def _rms_norm(x, weight, out, width):
 def _add_layer_norm_arrangement(x, residual, gamma, beta, out, width):
     gamma = gamma[None, :].expand((x.shape[0], -1))
     beta = beta[None, :].expand((x.shape[0], -1))
+
     return (
         x.tile((1, width.value)),
         residual.tile((1, width.value)),
@@ -99,7 +101,7 @@ def test_normalizations_are_coarsened(case, width, rows):
     assert group["enabled"]
 
     if case == "add_layer_norm":
-        # ``x`` and ``residual`` are only proved alike under launch checks.
+        # Launch checks prove that `x` and `residual` share a domain.
         assert group["program_constraints"]
 
 
@@ -107,6 +109,7 @@ def _reference(case, x, residual, weight, bias):
     if case == "rms_norm":
         x = x.float()
         normalized = x * torch.rsqrt(x.square().mean(dim=1, keepdim=True) + EPS)
+
         return normalized * weight.float()
 
     return torch.nn.functional.layer_norm(
@@ -150,6 +153,7 @@ def test_coarsened_normalizations_match_torch(device, dtype, rows, case):
 
 def _rms_unsqueeze_arrangement(x, weight, out, width):
     weight = weight.unsqueeze(0).expand((x.shape[0], -1))
+
     return (
         x.tile((1, width.value)),
         weight.tile((1, width.value)),
@@ -161,6 +165,7 @@ def _rms_unsqueeze_arrangement(x, weight, out, width):
 def _rms_mixed_rank_arrangement(x, weight, out, width):
     x_arranged = x.tile((1, width.value))
     weight = weight.tile((width.value,)).expand((x_arranged.shape[0], -1))
+
     return x_arranged, weight, out.tile((1, width.value)), width
 
 
@@ -168,6 +173,7 @@ def _layer_mixed_rank_arrangement(x, weight, bias, out, width):
     x_arranged = x.tile((1, width.value))
     weight = weight.tile((width.value,)).expand((x_arranged.shape[0], -1))
     bias = bias.tile((width.value,)).expand((x_arranged.shape[0], -1))
+
     return x_arranged, weight, bias, out.tile((1, width.value)), width
 
 
@@ -184,6 +190,7 @@ def _unsafe_mixed_rank_arrangement(x, weight, out, width):
     # This source has its own row domain; expanding it cannot prove a
     # single shared 1D vector for every row of the coarsened input.
     weight = weight.tile((1, width.value)).expand((arranged.shape[0], -1))
+
     return arranged, weight, out.tile((1, width.value)), width
 
 
@@ -258,10 +265,13 @@ def test_flagship_layout_has_launch_checked_weight_width(case):
         "out": torch.empty_like(x),
         "width": width,
     }
+
     if case == "layer":
         public["bias"] = torch.empty(width)
+
     validate(public)
     public["weight"] = torch.empty(2 * width)
+
     with pytest.raises(_RowProgramDomainMismatch):
         validate(public)
 
@@ -286,6 +296,7 @@ def test_flagship_broadcast_norms_match_torch(device, dtype, rows, case):
     weight = torch.randn((width,), device=device, dtype=dtype)
     bias = torch.randn_like(weight)
     out = torch.full_like(x, float("nan"))
+
     if case == "rms":
         kernel(x, weight, out, width)
         expected = _reference("rms_norm", x, None, weight, None)
@@ -294,6 +305,7 @@ def test_flagship_broadcast_norms_match_torch(device, dtype, rows, case):
         expected = torch.nn.functional.layer_norm(
             x.float(), (width,), weight.float(), bias.float(), EPS
         )
+
     tolerance = {} if dtype == torch.float32 else {"atol": 2e-2, "rtol": 2e-2}
     torch.testing.assert_close(out, expected.to(dtype), **tolerance)
 
@@ -320,6 +332,7 @@ def test_flagship_weight_mismatch_falls_back(device, case, monkeypatch):
 
     def outcome(kernel):
         out = torch.full_like(x, float("nan"))
+
         try:
             if case == "rms":
                 kernel(x, weight, out, width)
@@ -332,6 +345,7 @@ def test_flagship_weight_mismatch_falls_back(device, case, monkeypatch):
     expected = outcome(plain)
     monkeypatch.delenv(ENVIRONMENT_VARIABLE)
     actual = outcome(coarsened)
+
     if isinstance(expected, torch.Tensor):
         torch.testing.assert_close(actual, expected, equal_nan=True)
     else:

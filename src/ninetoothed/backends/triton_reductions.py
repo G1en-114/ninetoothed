@@ -329,6 +329,7 @@ def _checked_broadcast_vector(tensor, context, group):
     import sympy
 
     attrs = tensor.attrs
+
     if (
         attrs.get("source_ndim") != 1
         or tuple(attrs.get("layout_operations") or ()) != ("expand", "tile")
@@ -336,18 +337,25 @@ def _checked_broadcast_vector(tensor, context, group):
         or len(tensor.layout.value_accesses) != 1
     ):
         return False
+
     templates = tuple(attrs.get("access_templates") or ())
+
     if len(templates) != 1:
         return False
+
     offsets = tuple(templates[0].get("offsets", ()))
+
     if len(offsets) != 1:
         return False
+
     try:
         offset = sympy.sympify(offsets[0])
     except (sympy.SympifyError, TypeError):
         return False
+
     if sympy.Symbol("outer_index") in offset.free_symbols:
         return False
+
     row = next(
         (
             candidate
@@ -357,11 +365,14 @@ def _checked_broadcast_vector(tensor, context, group):
         ),
         None,
     )
+
     if row is None:
         return False
+
     source = tuple(map(str, attrs.get("source_shape", ())))
     row_source = tuple(map(str, row.attrs.get("source_shape", ())))
     constraints = tuple(group.get("program_constraints", ()))
+
     return (
         len(source) == 1
         and len(row_source) == 2

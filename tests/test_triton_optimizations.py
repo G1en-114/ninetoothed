@@ -60,8 +60,10 @@ def test_integer_offsets_and_tile_bound_require_complete_guards():
         == "result = (index - 1) // B + 1"
     )
     bound = "(index // B < (end - 1) // B + 1)"
+
     for guards in ("(index < end)", "(index >= 0)"):
         assert bound in _optimize(f"result = {guards} & {bound}")
+
     source = _optimize(f"result = (index < end) & (index >= 0) & {bound}")
     assert "index // B <" not in source
     assert "0 < 1" not in _optimize("result = (0 < 1) & (index < end)")

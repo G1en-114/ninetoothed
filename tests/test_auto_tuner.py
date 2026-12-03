@@ -147,7 +147,7 @@ def test_auto_tuner_remeasures_near_best_candidates(monkeypatch):
     cached = AutoTuner(
         (_foo, _bar, _baz),
         ("foo", "bar", "baz"),
-        benchmark=lambda *call: pytest.fail("selection should be cached"),
+        benchmark=lambda *call: pytest.fail("Selection should be cached."),
         cache_namespace=namespace,
     )
     cached(1)
@@ -219,10 +219,13 @@ def test_auto_tuner_drops_candidate_that_fails_refinement(monkeypatch, failed_du
 
     def benchmark(function, *_args):
         calls.append(function)
+
         if function is _bar:
             return 1.05
+
         if calls.count(_foo) == 1:
             return 1.00
+
         if failed_duration is None:
             raise RuntimeError("Launch failed during refinement.")
         return failed_duration

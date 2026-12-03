@@ -136,6 +136,7 @@ class AutoTuner:
 
         for round_index in range(self._refine_rounds):
             order = reversed(contenders) if round_index % 2 == 0 else contenders
+
             for i in order:
                 if i in failures:
                     continue
@@ -156,7 +157,7 @@ class AutoTuner:
             details = "; ".join(
                 f"{self._key_ids[i]}: {reason}" for i, reason in failures.items()
             )
-            raise RuntimeError(f"All auto-tuning candidates failed: {details}")
+            raise RuntimeError(f"All auto-tuning candidates failed: {details}.")
 
         return refined
 

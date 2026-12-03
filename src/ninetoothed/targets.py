@@ -704,6 +704,7 @@ def target_backend_options(
 
     if target.backend == Target.ASCENDC and "max_blocks" not in normalized:
         blocks = os.environ.get("NINETOOTHED_ASCENDC_MAX_BLOCKS")
+
         if blocks is not None:
             try:
                 normalized["max_blocks"] = int(blocks)

@@ -82,6 +82,7 @@ def coarsen_row_reductions(compiler, request, compilation):
             # The coarsened launch checks these and falls back when they fail.
             LAUNCH_CHECKED_SIZES: True
         }
+
         with _checked_coarsening_compile():
             coarsened = _compile_kernel(
                 replace(request, pipeline=pipeline, pass_options=pass_options),

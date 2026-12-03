@@ -59,7 +59,7 @@ def _metadata(**overrides):
 def test_structural_cache_preserves_validation_for_aliased_empty_tensor():
     abi = _abi()
     launch = _runtime_wrapper(
-        lambda *_: pytest.fail("empty tensors should skip the kernel"),
+        lambda *_: pytest.fail("Empty tensors should skip the kernel."),
         abi,
         validate_bindings=build_layout_transfer_validator(_metadata(), abi),
     )
@@ -68,6 +68,7 @@ def test_structural_cache_preserves_validation_for_aliased_empty_tensor():
     second = torch.empty_like(first)
 
     assert kernel(first, second) is second
+
     with pytest.raises(ValueError, match="non-overlapping"):
         kernel(first, first)
 

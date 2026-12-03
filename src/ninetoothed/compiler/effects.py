@@ -80,8 +80,10 @@ def tensor_read_pressure(program):
         def read(operands, *, dereference=False):
             nonlocal loop_indexed_loads
             dependent = False
+
             for roots, indexed, pointer in operands:
                 dependent |= indexed
+
                 if dereference or not pointer:
                     reads.update(roots)
                     loop_indexed_loads |= (
@@ -124,20 +126,25 @@ def tensor_read_pressure(program):
                 )
             else:
                 dependent = read(operands)
+
                 for region in op.regions:
                     local = dict(values)
+
                     if code == "scf.for":
                         induction, *carried = region.args
                         local[induction.name] = _ReadValue(dependent=True)
+
                         for arg, initial in zip(carried, operands[3:]):
                             local[arg.name] = _ReadValue(
                                 initial.roots if initial.pointer else frozenset(),
                                 True,
                                 initial.pointer,
                             )
+
                     yielded = visit(region, local, in_loop or code == "scf.for")
                     dependent |= any(value.dependent for value in yielded)
                     sources.extend(yielded)
+
                 result = _ReadValue(dependent=dependent)
 
             for value in op.results:

@@ -155,6 +155,7 @@ def test_coarsening_preserves_flat_program_order(device, rows):
     torch.testing.assert_close(out, x.reshape(-1, 16).sum(dim=1))
 
     x = x[:, :16]
+
     with pytest.raises(ValueError, match="domains do not match"):
         kernel(x, out[: rows - 1], 16)
 
@@ -165,6 +166,7 @@ def test_coarsening_preserves_flat_program_order(device, rows):
 
 def _target(**settings):
     metadata = {PROFILE_KEY: settings} if settings else {}
+
     return SimpleNamespace(platform=SimpleNamespace(metadata=metadata))
 
 
@@ -183,6 +185,7 @@ def test_platform_profiles_tune_or_disable_coarsening(monkeypatch):
     assert coarsening_parameters(_target(target_elements=512)) == (256, MAX_ROWS)
 
     monkeypatch.setenv(MAX_ROWS_VARIABLE, "24")
+
     with pytest.raises(ValueError, match="power of two"):
         coarsening_parameters(_target())
 

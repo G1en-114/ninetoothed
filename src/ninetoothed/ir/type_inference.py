@@ -77,6 +77,7 @@ def _fully_indexed_source(type_, subscript, index_types):
 
     elements = subscript.elts if isinstance(subscript, ast.Tuple) else (subscript,)
     rank = len(type_.attrs.get("source_shape", type_.shape))
+
     return len(elements) == len(index_types) == rank
 
 

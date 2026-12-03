@@ -313,6 +313,7 @@ class AscendCTarget(CScalarArithmeticMixin, EmitterTarget):
         lower = tile_lower = "0"
         upper = f"({total})"
         tile_upper = f"({selected[0].tasks})" if selected else ""
+
         if parallel:
             reserved = [
                 body,
@@ -327,6 +328,7 @@ class AscendCTarget(CScalarArithmeticMixin, EmitterTarget):
             def private(base):
                 name = allocate_private_symbol(base, *reserved)
                 reserved.append(name)
+
                 return name
 
             cap = private("NT_ASCENDC_MAX_BLOCKS")
@@ -438,6 +440,7 @@ def _parallel_legality(context, body, tiled, selected):
     tasks = c_integer_expr(
         " * ".join(f"({axis})" for axis in context.outer_axes) or "1"
     )
+
     if (
         inner is None
         or (
@@ -450,6 +453,7 @@ def _parallel_legality(context, body, tiled, selected):
 
     outputs = set(context.outputs)
     specs = {tensor.name: tensor for tensor in context.kernel.tensors}
+
     if (
         not outputs
         or any(not _outer_tiles_disjoint(specs.get(name)) for name in outputs)
@@ -464,6 +468,7 @@ def _parallel_legality(context, body, tiled, selected):
 
     untiled = {name for name in outputs if not specs[name].layout.levels}
     output_views = set(outputs)
+
     for block in context.kernel.ssa.blocks:
         for op in _walk_ops(block.operations):
             if (
@@ -472,15 +477,20 @@ def _parallel_legality(context, body, tiled, selected):
                 or op.opcode == "tensor.stride"
             ):
                 continue
+
             reads = op.operands[:1] if op.opcode == "mem.store" else op.operands
+
             if untiled.intersection(reads):
                 return "false", "output-read-indirectly"
+
             if op.operands[0] in output_views:
                 if op.opcode in {"tensor.extract", "mem.data_ptr"}:
                     return "false", "output-read-indirectly"
+
                 if op.opcode == "tensor.view":
                     if op.attrs.get("source") or not broadcast_view_parts(op):
                         return "false", "output-read-indirectly"
+
                     output_views.update(value.name for value in op.results)
 
     if any(op.opcode == "mem.load" for op in context.operations.values()):
@@ -495,6 +505,7 @@ def _parallel_legality(context, body, tiled, selected):
             )
         )
     )
+
     return guard, "no-runtime-guard" if guard == "false" else None
 
 
@@ -504,6 +515,7 @@ def _outer_tiles_disjoint(tensor):
         return False
 
     operations = tensor.attrs.get("layout_operations")
+
     return (
         operations is not None
         and not set(operations) - {"tile", "flatten", "squeeze", "unsqueeze", "permute"}

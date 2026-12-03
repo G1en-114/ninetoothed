@@ -202,6 +202,7 @@ class GroupReductionRows(Pass):
                 ),
                 None,
             )
+
             if row_tensor is not None:
                 for tensor in context.tensors:
                     if tuple(tensor.attrs.get("layout_operations") or ()) != (
@@ -209,10 +210,12 @@ class GroupReductionRows(Pass):
                         "tile",
                     ):
                         continue
+
                     source = tuple(map(str, tensor.attrs.get("source_shape", ())))
                     row_source = tuple(
                         map(str, row_tensor.attrs.get("source_shape", ()))
                     )
+
                     if len(source) == 1 and len(row_source) == 2:
                         size_constraints.append(((source[0],), (row_source[1],)))
                         size_constraints.append(
@@ -227,6 +230,7 @@ class GroupReductionRows(Pass):
                 schedule["row_group"]["program_constraints"] = tuple(
                     dict.fromkeys(size_constraints)
                 )
+
         group = schedule["row_group"]
 
         if group["enabled"]:

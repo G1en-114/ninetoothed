@@ -77,6 +77,7 @@ def profiles(monkeypatch):
 
 def _compile(case, platform):
     arrangement, application, tensors = _CASES[case]
+
     return DEFAULT_COMPILER.compile(
         CompileRequest(
             arrangement=arrangement,
@@ -94,7 +95,9 @@ def _compile(case, platform):
 def _inputs(case, device):
     if case == "flat":
         x = torch.arange(131, dtype=torch.float32, device=device)
+
         return (x, torch.full_like(x, float("nan"))), x + 1
+
     if case in {"vector", "coarsened"}:
         rows, width = (32, 13) if case == "vector" else (301, 16)
         x = torch.arange(rows * width, dtype=torch.float32, device=device).reshape(
@@ -102,16 +105,20 @@ def _inputs(case, device):
         )
         expected = x.sum(dim=1)
         args = (x, torch.full_like(expected, float("nan")))
+
         return (*args, 16) if case == "coarsened" else args, expected
+
     if case == "matmul":
         lhs = torch.ones((48, 64), dtype=torch.float16, device=device)
         rhs = torch.ones((64, 48), dtype=torch.float16, device=device)
         expected = lhs @ rhs
+
         return (lhs, rhs, torch.full_like(expected, float("nan"))), expected
 
     out = torch.zeros(32, device=device)
     expected = torch.zeros_like(out)
     expected[0] = 32
+
     return (out,), expected
 
 
@@ -142,8 +149,10 @@ def test_grid_stride_source_and_launch(
     assert source.count("tl.num_programs(0)") == 1
     assert "    for ninetoothed_program_id in tl.range(tl.program_id(0)," in source
     assert "        index = offsets" in source
+
     if case == "coarsened":
         assert bounded.artifact.metadata["row_coarsening"] == {"rows": 64}
+
     if case == "matmul":
         assert (
             bounded.artifact.metadata["ssa_schedule"]["granularity"] == "blocked-linalg"

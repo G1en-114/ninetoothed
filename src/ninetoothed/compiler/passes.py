@@ -587,51 +587,67 @@ def _platform_num_warps(program, schedule, context):
         return None
 
     overrides = context.resolved_target.platform.metadata.get("triton_num_warps", {})
+
     if not isinstance(overrides, Mapping):
         raise ValueError("Platform `triton_num_warps` must be a mapping.")
 
     policies = {}
+
     for granularity, policy in overrides.items():
         label = f"Platform `triton_num_warps` for `{granularity}`"
+
         if not isinstance(granularity, str) or not granularity:
-            raise ValueError(f"{label} must use a nonempty schedule name.")
+            raise ValueError(f"Invalid {label}: use a nonempty schedule name.")
 
         max_inputs = None
         guard_loops = False
         warps = policy
+
         if isinstance(policy, Mapping):
             keys = {"warps", "max_input_tensors", "require_no_loop_indexed_loads"}
+
             if "warps" not in policy or policy.keys() - keys:
-                raise ValueError(f"{label} must specify `warps` and only known keys.")
+                raise ValueError(
+                    f"Invalid {label}: specify `warps` and only known keys."
+                )
+
             warps = policy["warps"]
             max_inputs = policy.get("max_input_tensors")
             guard_loops = policy.get("require_no_loop_indexed_loads", False)
+
             if "max_input_tensors" in policy and (
                 type(max_inputs) is not int or max_inputs < 0
             ):
                 raise ValueError(
-                    f"{label}: `max_input_tensors` must be a nonnegative integer."
+                    f"Invalid {label}: `max_input_tensors` must be a nonnegative integer."
                 )
+
             if type(guard_loops) is not bool:
                 raise ValueError(
-                    f"{label}: `require_no_loop_indexed_loads` must be boolean."
+                    f"Invalid {label}: `require_no_loop_indexed_loads` must be boolean."
                 )
 
         values = warps if isinstance(warps, tuple) else (warps,)
+
         if not values or any(
             type(value) is not int or value < 1 or value & (value - 1)
             for value in values
         ):
-            raise ValueError(f"{label}: warp counts must be positive powers of two.")
+            raise ValueError(
+                f"Invalid {label}: warp counts must be positive powers of two."
+            )
+
         policies[granularity] = (warps, max_inputs, guard_loops)
 
     warps, max_inputs, guard_loops = policies.get(
         schedule.get("granularity", "elementwise-grid"), (None, None, False)
     )
+
     if max_inputs is not None or guard_loops:
         from ninetoothed.compiler.effects import tensor_read_pressure
 
         reads, indexed = tensor_read_pressure(program)
+
         if (max_inputs is not None and reads > max_inputs) or (guard_loops and indexed):
             return None
 
@@ -704,10 +720,12 @@ class OptimizeSchedule(Pass):
             self.optimization_policy(context.backend, analysis, schedule)
         )
         platform_warps = _platform_num_warps(program, schedule, context)
+
         if platform_warps is not None:
             optimization = _merge_nested(
                 optimization, {"schedule": {"num_warps": platform_warps}}
             )
+
         optimization_options = dict(
             _pass_options(context, self.name, "ssa.optimize_schedule")
         )

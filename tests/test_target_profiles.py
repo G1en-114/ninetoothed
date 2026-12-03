@@ -332,6 +332,7 @@ def _warp_frontend(body, specs):
         )
         for name, shape, dtype in specs
     )
+
     return FrontendModule(
         name="warp_test",
         tensors=tensors,
@@ -360,6 +361,7 @@ def _pointwise_warp_frontend(input_count):
     inputs = ("first", "second", "third", "fourth", "fifth")
     expression = " + ".join(("first", *inputs[:input_count], "1"))
     specs = tuple((name, ("64",), "float32") for name in (*inputs, "out"))
+
     return _warp_frontend(f"    out = {expression}", specs)
 
 
@@ -462,6 +464,7 @@ def test_triton_profile_rejects_invalid_warp_policy(compiler_registry, policy, e
         metadata={"triton_num_warps": {"elementwise-grid": policy}},
     )
     compiler_registry.register(profile)
+
     with pytest.raises(ValueError, match=f"triton_num_warps.*{error}"):
         _compile_warps(profile.name, _pointwise_warp_frontend(1))
 

@@ -51,9 +51,7 @@ def _reduction_schedule(application):
 
 
 def test_symbolic_store_constraints():
-    assert _symbolic_store_constraints(("1", "a"), ("1", "b")) == (
-        (("a",), ("b",)),
-    )
+    assert _symbolic_store_constraints(("1", "a"), ("1", "b")) == ((("a",), ("b",)),)
     assert _symbolic_store_constraints(("1", "a"), ("1", "a")) == ()
     # Static extents must match exactly, and ranks must agree.
     assert _symbolic_store_constraints(("1", "a"), ("2", "a")) is None

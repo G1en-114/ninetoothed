@@ -61,7 +61,7 @@ def test_dynamic_outer_domain_uses_block_row_groups():
 
     assert group["enabled"], group["reason"]
     assert metadata["program_mode"]["block"]
-    # x and out own different size symbols: one equality per outer dimension.
+    # X and out own different size symbols: one equality per outer dimension.
     assert len(group["program_constraints"]) == 2
 
 

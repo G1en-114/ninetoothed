@@ -87,6 +87,7 @@ def test_offset_views_reuse_preparation(device, counted_prepare, monkeypatch):
 
     def count_view(tensor, *args, **kwargs):
         views.append(tensor.data_ptr())
+
         return as_strided(tensor, *args, **kwargs)
 
     monkeypatch.setattr(torch.Tensor, "as_strided", count_view)

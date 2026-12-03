@@ -1356,6 +1356,7 @@ def _emit_value(name: str, ctx: _EmitContext) -> str:
                         identity = _reduction_identity(
                             operator, op.results[0].type, ctx.target
                         )
+
                     operand = ctx.target.where(mask, operand, identity)
 
             axis = int(op.attrs.get("axis", 0) or 0)
@@ -1529,9 +1530,11 @@ def _operation_expr(op: ssa.Operation, ctx: _EmitContext) -> str:
 
     if opcode == "tensor.extract":
         tensor = op.operands[0]
+
         if op.attrs.get("index_broadcast"):
             coords = _current_coords(_value_axes(op.results[0].name, ctx), ctx)
             indices, _ = _broadcast_source_access(op, coords, ctx)
+
             return _load_source_tensor(tensor, indices, ctx)
 
         indices = tuple(_emit_index_value(operand, ctx) for operand in op.operands[1:])
@@ -1891,8 +1894,10 @@ def _emit_element(name: str, coords: tuple[str, ...], ctx: _EmitContext) -> str:
 
     if op.opcode == "tensor.extract":
         base = op.operands[0]
+
         if op.attrs.get("index_broadcast"):
             indices, _ = _broadcast_source_access(op, coords, ctx)
+
             return _load_source_tensor(base, indices, ctx)
 
         extract_indices = tuple(
@@ -2149,10 +2154,12 @@ def _reduction_input_mask(
 
         if op.opcode == "tensor.extract":
             base = op.operands[0]
+
             if op.attrs.get("index_broadcast"):
                 indices, mask = _broadcast_source_access(
                     op, coords, ctx, mask_index_domain=True
                 )
+
                 return _source_bounds_mask(
                     ctx.tensor_infos.get(base), indices, base_mask=mask
                 )
@@ -3128,6 +3135,7 @@ def _view_base_coords(
         return coords
 
     parts = [part.strip() for part in subscript.strip("()").split(",") if part.strip()]
+
     if "..." in parts:
         ellipsis = parts.index("...")
         count = max(0, len(_value_axes(op.operands[0], ctx)) - parts.count(":"))
@@ -3885,23 +3893,29 @@ def _broadcast_source_access(op, coords, ctx, *, mask_index_domain=False):
 
     for operand in op.operands[1:]:
         axes = _value_axes(operand, ctx)
+
         if not axes:
             indices.append(_emit_index_value(operand, ctx))
             continue
 
         index_coords = _broadcast_coords(coords, result_axes, axes)
         index = _emit_element(operand, index_coords, ctx)
+
         if ctx.target.c_style_syntax and not _integer_expr(index):
             index = ctx.target.index_cast(index)
+
         indices.append(index)
         # Ordinary loads use the computed index, including explicit fill
         # values. Reductions separately exclude lanes outside the index tile.
+
         if mask_index_domain:
             mask = _reduction_input_mask(operand, index_coords, ctx)
+
             if mask is not None:
                 masks.append(mask)
 
     mask = " & ".join(f"({item})" for item in dict.fromkeys(masks)) or None
+
     return tuple(indices), mask
 
 

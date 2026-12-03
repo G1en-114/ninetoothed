@@ -23,8 +23,10 @@ class AscendCBackend(Backend):
         result = dict(super().normalize_options(options))
         result["arch"] = normalize_ascendc_arch(result.get("arch", "native"))
         max_blocks = result.get("max_blocks", 1)
+
         if type(max_blocks) is not int or not 1 <= max_blocks <= 2**32 - 1:
             raise ValueError("AscendC `max_blocks` must be a positive uint32 integer.")
+
         result["max_blocks"] = max_blocks
 
         return result

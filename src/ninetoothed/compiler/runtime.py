@@ -939,6 +939,7 @@ def _structural_call_key(abi, scalar_sources, args, kwargs):
     """
     names = abi.public_args
     positional = len(args)
+
     if positional > len(names):
         return None
 
@@ -1228,6 +1229,7 @@ def _verified_runtime_launch(launch, abi=None):
                 _remember_structural_launch(
                     structural_launches, structural_key, template
                 )
+
         cached_prepared = remember(
             _two_tensor_call_identity(prepared.guard.two_tensor_state)
             if prepared.guard.two_tensor_state is not None

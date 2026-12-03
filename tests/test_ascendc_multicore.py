@@ -291,8 +291,10 @@ def test_block_option_precedence_and_environment_validation(monkeypatch):
         == 2
     )
     monkeypatch.setenv("NINETOOTHED_ASCENDC_MAX_BLOCKS", "2.5")
+
     with pytest.raises(ValueError, match="NINETOOTHED_ASCENDC_MAX_BLOCKS.*positive"):
         _lower(platform=profile.name)
+
     assert (
         _lower(platform=profile.name, max_blocks=1).metadata["ascendc_execution"][
             "max_blocks"

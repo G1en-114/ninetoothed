@@ -101,14 +101,18 @@ class _IndexSimplifier(ast.NodeTransformer):
     def _index(self, node):
         if isinstance(node, ast.Name):
             return node.id in self.index_names
+
         if isinstance(node, ast.Constant):
             return type(node.value) is int
+
         if isinstance(node, ast.BinOp):
             return isinstance(
                 node.op, (ast.Add, ast.Sub, ast.Mult, ast.FloorDiv, ast.Mod)
             ) and (self._index(node.left) and self._index(node.right))
+
         if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
             return self._index(node.operand)
+
         if isinstance(node, ast.Subscript):
             return self._index(node.value) and all(
                 isinstance(part, (ast.Constant, ast.Slice, ast.Tuple))
@@ -136,8 +140,10 @@ class _IndexSimplifier(ast.NodeTransformer):
         for product, mod in ((node.left, node.right), (node.right, node.left)):
             if not (_binary(product, ast.Mult) and _binary(mod, ast.Mod)):
                 continue
+
             if not (self._positive_tile(mod.right) and self._index(mod.left)):
                 continue
+
             for div, factor in (
                 (product.left, product.right),
                 (product.right, product.left),
@@ -163,7 +169,9 @@ class _IndexSimplifier(ast.NodeTransformer):
         """Use a same-shape nonnegative guard to prove tile-local bounds."""
         if not isinstance(node, ast.Compare) or len(node.ops) != 1:
             return False
+
         coordinate = node.left
+
         if not (
             _binary(coordinate, (ast.Mod, ast.FloorDiv))
             and self._positive_tile(coordinate.right)
@@ -179,10 +187,13 @@ class _IndexSimplifier(ast.NodeTransformer):
     def _tile_upper_bound(self, clause, clauses, nonnegative):
         if not isinstance(clause, ast.Compare) or len(clause.ops) != 1:
             return False
+
         if not isinstance(clause.ops[0], ast.Lt):
             return False
+
         coordinate = clause.left
         upper = clause.comparators[0]
+
         if not (
             _binary(coordinate, ast.FloorDiv)
             and self._positive_tile(coordinate.right)
@@ -195,7 +206,9 @@ class _IndexSimplifier(ast.NodeTransformer):
             and _integer(upper.left.left.right, 1)
         ):
             return False
+
         size = upper.left.left.left
+
         return any(
             isinstance(guard, ast.Compare)
             and len(guard.ops) == 1
@@ -209,6 +222,7 @@ class _IndexSimplifier(ast.NodeTransformer):
         """Cancel scalar tile names and constants, retaining every vector term."""
         if not isinstance(node.op, (ast.Add, ast.Sub)) or not self._index(node):
             return node
+
         terms = []
 
         def collect(part, sign):
@@ -228,21 +242,30 @@ class _IndexSimplifier(ast.NodeTransformer):
             if isinstance(part, ast.Constant) and type(part.value) is int
         )
         scalar_counts = {}
+
         for sign, part in terms:
             if isinstance(part, ast.Name) and part.id in self.positive_tiles:
                 scalar_counts[part.id] = scalar_counts.get(part.id, 0) + sign
+
         kept = []
+
         for sign, part in terms:
             if isinstance(part, ast.Constant) and type(part.value) is int:
                 continue
+
             if isinstance(part, ast.Name) and part.id in scalar_counts:
                 count = scalar_counts[part.id]
+
                 if count == 0 or count * sign < 0:
                     continue
+
                 scalar_counts[part.id] -= sign
+
             kept.append((sign, part))
+
         if constant:
             kept.append((1 if constant > 0 else -1, ast.Constant(abs(constant))))
+
         if not kept:
             # A vector expression can never be replaced with a scalar zero.
             return (
@@ -250,8 +273,10 @@ class _IndexSimplifier(ast.NodeTransformer):
                 if any(not isinstance(part, ast.Constant) for _, part in terms)
                 else ast.Constant(0)
             )
+
         sign, first = kept[0]
         result = first if sign > 0 else ast.UnaryOp(op=ast.USub(), operand=first)
+
         for sign, part in kept[1:]:
             result = ast.BinOp(
                 left=result, op=ast.Add() if sign > 0 else ast.Sub(), right=part
@@ -265,6 +290,7 @@ class _IndexSimplifier(ast.NodeTransformer):
             return node.left
 
         clauses = tuple(_conjuncts(node))
+
         if not all(
             (
                 isinstance(clause, ast.Compare)
@@ -282,6 +308,7 @@ class _IndexSimplifier(ast.NodeTransformer):
             if self._nonnegative_guard(clause)
         }
         kept = {}
+
         for clause in clauses:
             if not (
                 self._implied_bound(clause, nonnegative)
@@ -329,6 +356,7 @@ class _IndexSimplifier(ast.NodeTransformer):
             return node
 
         result, *rest = kept.values()
+
         for clause in rest:
             result = ast.BinOp(left=result, op=ast.BitAnd(), right=clause)
         return result
@@ -356,6 +384,7 @@ class _IndexSimplifier(ast.NodeTransformer):
 
         if isinstance(node.op, (ast.Add, ast.Sub)):
             linear = self._linear(node)
+
             if linear is not node:
                 return linear
 
@@ -363,6 +392,7 @@ class _IndexSimplifier(ast.NodeTransformer):
             if isinstance(node.op, operator):
                 if _integer(node.right, identity) and self._index(node.left):
                     return node.left
+
                 if (
                     operator is not ast.FloorDiv
                     and _integer(node.left, identity)
@@ -452,10 +482,13 @@ _PURE_MATH = frozenset(
 def _pure_call(node):
     if isinstance(node, ast.Name):
         return node.id in _PURE_HELPERS
+
     if _tl_intrinsic(node) in _PURE_INTRINSICS:
         return True
+
     if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Attribute):
         parent = node.value
+
         if isinstance(parent.value, ast.Name):
             if parent.value.id == "tl" and parent.attr == "math":
                 return node.attr in _PURE_MATH
@@ -540,12 +573,14 @@ def _collect_loads(statements, groups):
                 continue
 
             key = ast.dump(node)
+
             if key not in available:
                 dependencies = frozenset(
                     part.id for part in ast.walk(node) if isinstance(part, ast.Name)
                 )
                 available[key] = _LoadGroup(statement, dependencies)
                 groups.append(available[key])
+
             available[key].uses.append(node)
 
         writes = {target.id for target in statement.targets}
