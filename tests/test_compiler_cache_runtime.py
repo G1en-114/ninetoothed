@@ -7,6 +7,7 @@ import torch
 from ninetoothed.backends.core import Artifact, BuiltArtifact, Target
 from ninetoothed.backends.materializers.cuda import _cuda_wrapper
 from ninetoothed.compiler.cache import (
+    _runtime_cuda_architecture,
     compilation_cache_key,
     stable_digest,
     write_source,
@@ -224,6 +225,49 @@ def test_content_digest_is_stable_for_a_b_a_sources():
     a2 = stable_digest({"name": "same", "source": "A"})
     assert a1 == a2
     assert a1 != b
+
+
+@pytest.mark.parametrize(
+    "capability",
+    (
+        None,
+        (9,),
+        (9, 0, 1),
+        (9, "0"),
+        (True, 0),
+        [9, 0],
+        RuntimeError(),
+        AttributeError(),
+    ),
+)
+def test_runtime_cuda_architecture_ignores_unknown_capability(monkeypatch, capability):
+    def get_device_capability(device):
+        if isinstance(capability, Exception):
+            raise capability
+        return capability
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 1)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", get_device_capability)
+
+    assert _runtime_cuda_architecture() == {
+        "cuda_current_capability": None,
+        "cuda_visible_capabilities": (),
+    }
+
+
+def test_runtime_cuda_architecture_keeps_ordered_unique_valid_capabilities(monkeypatch):
+    capabilities = ((8, 6), None, (12, 0), (8, 6))
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 2)
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: len(capabilities))
+    monkeypatch.setattr(torch.cuda, "get_device_capability", capabilities.__getitem__)
+
+    assert _runtime_cuda_architecture() == {
+        "cuda_current_capability": "sm_120",
+        "cuda_visible_capabilities": ("sm_86", "sm_120"),
+    }
 
 
 @pytest.mark.parametrize("backend", ("cuda", "tilelang", "triton"))

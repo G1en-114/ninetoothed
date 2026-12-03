@@ -307,14 +307,30 @@ def _runtime_cuda_architecture() -> Mapping[str, Any]:
             "cuda_visible_capabilities": (),
         }
 
-    def capability(device: int) -> str:
-        major, minor = torch.cuda.get_device_capability(device)
+    def capability(device: int) -> str | None:
+        try:
+            pair = torch.cuda.get_device_capability(device)
+        except (RuntimeError, AttributeError):
+            return None
+
+        if not (
+            isinstance(pair, tuple)
+            and len(pair) == 2
+            and all(type(part) is int for part in pair)
+        ):
+            return None
+
+        major, minor = pair
 
         return f"sm_{major}{minor}"
 
     current = capability(torch.cuda.current_device())
     visible = tuple(
-        dict.fromkeys(capability(device) for device in range(torch.cuda.device_count()))
+        dict.fromkeys(
+            result
+            for device in range(torch.cuda.device_count())
+            if (result := capability(device)) is not None
+        )
     )
 
     return {
