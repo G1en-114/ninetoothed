@@ -10,10 +10,19 @@ matching CANN and ``torch_npu`` environment and source the toolkit's
 Select ``backend="ascendc"`` in ``ninetoothed.make``. For the Ascend910B2C,
 ``platform="ascend-910b2c"`` records the concrete device contract. Execution
 uses NPU devices even with the legacy ``generic`` platform description.
-The only backend option is ``arch``: ``native`` by default, or ``dav-c220``
+The ``arch`` backend option is ``native`` by default, or ``dav-c220``
 and supported Ascend 910B family names. ``NINETOOTHED_ASCENDC_ARCH`` can supply
 a concrete architecture for native selection. The resolved architecture and
 local compiler identity participate in the compilation cache key.
+
+The ``max_blocks`` backend option caps the number of blocks used for scalar
+execution. It takes precedence over ``NINETOOTHED_ASCENDC_MAX_BLOCKS`` and the
+platform's ``ascendc_max_blocks`` metadata, and is part of the cache key.
+All built-in profiles default to one block. Larger values opt in to contiguous
+outer-tile partitioning for kernels whose writes are proved disjoint. If the
+runtime does not find dense output views disjoint from inputs and each other,
+only block zero executes. Multicore execution still requires validation on
+target NPU hardware; choose a cap supported by your device.
 
 The baseline uses the shared SSA walker for indexed and masked memory access,
 broadcasting, loops, reductions and decomposed linear algebra. A single scalar

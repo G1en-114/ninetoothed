@@ -470,6 +470,8 @@ def _render_source(
         and program.metadata.get("optimization", {}).get("preserve_linalg")
     )
 
+    outer_partition_inner = None
+
     if vector_scalar_program:
         axes = outer_axes
         total = _target_index_expr(target, _product(outer_axes))
@@ -537,6 +539,7 @@ def _render_source(
     elif split_outer_inner:
         axes = value_axes
         inner_total = _product(value_axes)
+        outer_partition_inner = inner_total
         total = _target_index_expr(
             target, f"({_product(outer_axes)}) * ({inner_total})"
         )
@@ -549,6 +552,7 @@ def _render_source(
         )
     else:
         axes = outer_axes
+        outer_partition_inner = "1"
         total = _target_index_expr(target, _product(axes))
         grid_total = total
         outer_index_expr = target.index_name
@@ -613,6 +617,7 @@ def _render_source(
         operations=operations,
         stores=stores,
         outer_axes=outer_axes,
+        outer_partition_inner=outer_partition_inner,
         grid_total=grid_total,
         axes=axes,
         vector_program=vector_reduction_program,

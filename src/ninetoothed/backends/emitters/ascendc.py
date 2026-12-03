@@ -15,8 +15,10 @@ from ninetoothed.backends.emitters.c_types import (
     render_c_type_support,
     render_int32_cast_support,
 )
-from ninetoothed.backends.emitters.expressions import c_integer_expr
+from ninetoothed.backends.emitters.expressions import c_integer_expr, product
+from ninetoothed.backends.emitters.memory_guard import dense_staging_memory_guard
 from ninetoothed.backends.emitters.task_launch import allocate_private_symbol
+from ninetoothed.compiler.effects import broadcast_view_parts
 from ninetoothed.ir import Kernel, ssa
 
 _normalize_dtype = common.normalize_dtype
@@ -180,9 +182,6 @@ class AscendCTarget(CScalarArithmeticMixin, EmitterTarget):
         return f"nt_scalar_load({self.tensor_ref(tensor)}, {index})"
 
     def schedule_context(self, context):
-        from ninetoothed.backends.emitters.memory_guard import (
-            dense_staging_memory_guard,
-        )
         from ninetoothed.backends.emitters.scalar_tiles import plan_scalar_tiles
 
         arena = []
@@ -223,12 +222,6 @@ class AscendCTarget(CScalarArithmeticMixin, EmitterTarget):
                     "budget": 184 * 1024,
                     "nonoverlap_guard": guard,
                 }
-
-        context.scheduled_metadata["ascendc_execution"] = {
-            "physical_blocks": 1,
-            "scalar_executor": "block-zero/subblock-zero",
-            "parallel_scalar_stores": False,
-        }
 
         return context
 
@@ -290,18 +283,100 @@ class AscendCTarget(CScalarArithmeticMixin, EmitterTarget):
             f"    __gm__ {self.type_name(context.tensors[name].dtype)}* {name} = (__gm__ {self.type_name(context.tensors[name].dtype)}*){pointer};"
             for name, pointer in gm.items()
         )
-        fallback = f"for (int64_t {self.index_name}=0; {self.index_name}<({total}); ++{self.index_name}) {{\n{common.indent_block(body, '    ')}\n}}"
         selected = context.lowering_plans.get("scalar_tiles")
+        max_blocks = context.kernel.compiler_options.get("backend_options", {}).get(
+            "max_blocks", 1
+        )
+        logical = allocate_private_symbol("nt_scalar_task", body, *names)
+        tiled = selected[0].body.replace("GetBlockIdx()", logical) if selected else ""
+        parallel_guard, rejection = (
+            _parallel_legality(context, body, tiled, selected)
+            if max_blocks > 1
+            else ("false", None)
+        )
+        parallel = parallel_guard != "false"
+        context.scheduled_metadata["ascendc_execution"] = {
+            "physical_blocks": "min(max_blocks, outer_tiles)" if parallel else 1,
+            "max_blocks": max_blocks,
+            "partition": "contiguous-outer-tiles" if parallel else "none",
+            "parallel_guard": parallel_guard,
+            "parallel_rejection": rejection,
+            "scalar_executor": "per-block-outer-tile-range"
+            if parallel
+            else "block-zero/subblock-zero",
+            "parallel_scalar_stores": parallel,
+        }
+
+        defines = kernel_setup = launch_setup = ""
+        block_check = "GetBlockIdx()!=0 || GetSubBlockIdx()!=0"
+        blocks = "1"
+        lower = tile_lower = "0"
+        upper = f"({total})"
+        tile_upper = f"({selected[0].tasks})" if selected else ""
+        if parallel:
+            reserved = [
+                body,
+                tiled,
+                parallel_guard,
+                *names,
+                *gm.values(),
+                *half_storage.values(),
+                stream,
+            ]
+
+            def private(base):
+                name = allocate_private_symbol(base, *reserved)
+                reserved.append(name)
+                return name
+
+            cap = private("NT_ASCENDC_MAX_BLOCKS")
+            outer = private("nt_outer_total")
+            block = private("nt_block")
+            count = private("nt_blocks")
+            enabled = private("nt_parallel")
+            per_block = private("nt_per")
+            extra = private("nt_extra")
+            begin = private("nt_begin")
+            end = private("nt_end")
+            inner = private("nt_inner_total")
+            outer_expr = (
+                " * ".join(
+                    f"(int64_t)({c_integer_expr(axis)})" for axis in context.outer_axes
+                )
+                or "1"
+            )
+
+            defines = f"#define {cap} {max_blocks}\n"
+            block_check = "GetSubBlockIdx()!=0"
+            kernel_setup = f"""    const int64_t {outer} = {outer_expr};
+    const int64_t {count} = (int64_t)GetBlockNum();
+    const int64_t {block} = (int64_t)GetBlockIdx();
+    const bool {enabled} = {count} > 1 && {outer} > 0 && ({parallel_guard});
+    if (!{enabled} && {block} != 0) return;
+    const int64_t {per_block} = {enabled} ? {outer} / {count} : {outer};
+    const int64_t {extra} = {enabled} ? {outer} % {count} : 0;
+    const int64_t {begin} = {enabled} ? {block} * {per_block} + ({block} < {extra} ? {block} : {extra}) : 0;
+    const int64_t {end} = {begin} + {per_block} + ({block} < {extra} ? 1 : 0);
+    const int64_t {inner} = {outer} > 0 ? ({total}) / {outer} : 0;
+"""
+            launch_setup = f"""    const int64_t {outer} = {outer_expr};
+    int64_t {count} = {cap};
+    if ({count} > {outer}) {count} = {outer};
+    if ({count} < 1) {count} = 1;
+"""
+            blocks = f"(uint32_t){count}"
+            tile_lower, tile_upper = begin, end
+            lower, upper = f"{begin} * {inner}", f"{end} * {inner}"
+
+        fallback = f"for (int64_t {self.index_name}={lower}; {self.index_name}<{upper}; ++{self.index_name}) {{\n{common.indent_block(body, '    ')}\n}}"
         task_body = fallback
 
         if selected is not None:
-            plan, guard, arena = selected
-            logical = allocate_private_symbol("nt_scalar_task", body, *names)
-            tiled = plan.body.replace("GetBlockIdx()", logical)
+            _, guard, arena = selected
             task_body = (
                 f"if ({guard}) {{\n"
                 + common.indent_block("\n".join(arena), "    ")
-                + f"\n    for (int64_t {logical}=0; {logical}<({plan.tasks}); ++{logical}) {{\n"
+                + f"\n    for (int64_t {logical}={tile_lower}; {logical}<{tile_upper}; ++{logical}) {{\n"
                 + common.indent_block(tiled, "        ")
                 + "\n    }\n} else {\n"
                 + common.indent_block(fallback, "    ")
@@ -330,7 +405,7 @@ class AscendCTarget(CScalarArithmeticMixin, EmitterTarget):
 #include <type_traits>
 #include <limits>
 #include <string.h>
-using namespace AscendC;
+{defines}using namespace AscendC;
 {support}
 extern "C" __global__ __aicore__ void {kernel_name}_kernel(
 {_render_signature_params(parameters)}
@@ -339,18 +414,104 @@ extern "C" __global__ __aicore__ void {kernel_name}_kernel(
 #ifdef __DAV_C220_CUBE__
     return;
 #endif
-    if (GetBlockIdx()!=0 || GetSubBlockIdx()!=0) {{ return; }}
+    if ({block_check}) {{ return; }}
 {casts}
-{common.indent_block(task_body, "    ")}
+{kernel_setup}{common.indent_block(task_body, "    ")}
 }}
 extern "C" int launch_{kernel_name}(
 {_render_signature_params(host_parameters)}
 ) {{
 {decode}
-    {kernel_name}_kernel<<<1, nullptr, {stream}>>>({", ".join(arguments)});
+{launch_setup}    {kernel_name}_kernel<<<{blocks}, nullptr, {stream}>>>({", ".join(arguments)});
     return 0;
 }}
 """
+
+
+def _parallel_legality(context, body, tiled, selected):
+    if re.search(r"\bGetBlockIdx\s*\(", f"{body}\n{tiled}"):
+        return "false", "body-uses-block-index"
+
+    outer = product(context.outer_axes)
+    inner = context.outer_partition_inner
+    total = c_integer_expr(context.total)
+    tasks = c_integer_expr(
+        " * ".join(f"({axis})" for axis in context.outer_axes) or "1"
+    )
+    if (
+        inner is None
+        or (
+            total != c_integer_expr(f"({outer}) * ({inner})")
+            and (inner != "1" or total != c_integer_expr(outer))
+        )
+        or (selected is not None and selected[0].tasks != tasks)
+    ):
+        return "false", "total-not-outer-multiple"
+
+    outputs = set(context.outputs)
+    specs = {tensor.name: tensor for tensor in context.kernel.tensors}
+    if (
+        not outputs
+        or any(not _outer_tiles_disjoint(specs.get(name)) for name in outputs)
+        or any(
+            store.attrs.get("indices")
+            or store.attrs.get("subscript")
+            or store.attrs.get("source")
+            for store in context.stores
+        )
+    ):
+        return "false", "output-tiles-may-overlap"
+
+    untiled = {name for name in outputs if not specs[name].layout.levels}
+    output_views = set(outputs)
+    for block in context.kernel.ssa.blocks:
+        for op in _walk_ops(block.operations):
+            if (
+                not op.operands
+                or op.opcode.startswith(("shape.", "dtype.", "index."))
+                or op.opcode == "tensor.stride"
+            ):
+                continue
+            reads = op.operands[:1] if op.opcode == "mem.store" else op.operands
+            if untiled.intersection(reads):
+                return "false", "output-read-indirectly"
+            if op.operands[0] in output_views:
+                if op.opcode in {"tensor.extract", "mem.data_ptr"}:
+                    return "false", "output-read-indirectly"
+                if op.opcode == "tensor.view":
+                    if op.attrs.get("source") or not broadcast_view_parts(op):
+                        return "false", "output-read-indirectly"
+                    output_views.update(value.name for value in op.results)
+
+    if any(op.opcode == "mem.load" for op in context.operations.values()):
+        return "false", "no-runtime-guard"
+
+    guard = (
+        selected[1]
+        if selected
+        else c_integer_expr(
+            dense_staging_memory_guard(
+                context, context.variables, context.outputs, dense_inputs=False
+            )
+        )
+    )
+    return guard, "no-runtime-guard" if guard == "false" else None
+
+
+def _outer_tiles_disjoint(tensor):
+    """Admit only the frontend's one-to-one view transforms and regular tiles."""
+    if tensor is None or tensor.layout is None or tensor.jagged_dim is not None:
+        return False
+
+    operations = tensor.attrs.get("layout_operations")
+    return (
+        operations is not None
+        and not set(operations) - {"tile", "flatten", "squeeze", "unsqueeze", "permute"}
+        and tensor.attrs.get("custom_tiling") is False
+        and (
+            tensor.layout.view_access is not None or bool(tensor.layout.value_accesses)
+        )
+    )
 
 
 def _ascendc_float_suffix(value: str) -> str:

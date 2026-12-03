@@ -702,6 +702,20 @@ def target_backend_options(
     """Bind backend toolchain options to an explicit concrete target."""
     normalized = dict(options)
 
+    if target.backend == Target.ASCENDC and "max_blocks" not in normalized:
+        blocks = os.environ.get("NINETOOTHED_ASCENDC_MAX_BLOCKS")
+        if blocks is not None:
+            try:
+                normalized["max_blocks"] = int(blocks)
+            except ValueError as error:
+                raise ValueError(
+                    "NINETOOTHED_ASCENDC_MAX_BLOCKS must be a positive integer."
+                ) from error
+        else:
+            normalized["max_blocks"] = target.platform.metadata.get(
+                "ascendc_max_blocks", 1
+            )
+
     if target.backend != Target.CUDA:
         return normalized
 

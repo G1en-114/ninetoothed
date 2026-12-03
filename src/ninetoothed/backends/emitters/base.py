@@ -29,6 +29,7 @@ class ModuleRenderContext:
     block_program: bool
     scalar_program: bool
     cooperative_reduction_program: bool = False
+    outer_partition_inner: str | None = None
     private_meta_parameters: tuple[tuple[str, int], ...] = ()
     scheduled_metadata: Mapping[str, Any] = field(default_factory=dict)
     lowering_plans: dict[str, Any] = field(default_factory=dict)
