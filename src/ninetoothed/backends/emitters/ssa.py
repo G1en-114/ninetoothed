@@ -586,7 +586,7 @@ def _render_source(
         ),
         cooperative_reduction_program=cooperative_reduction_program,
     )
-    body = _with_contiguous_1d_fast_path(
+    body = _with_contiguous_fast_path(
         kernel,
         target,
         body,
@@ -648,7 +648,7 @@ def _launch_block(kernel: Kernel) -> tuple[str, ...]:
     return (str(threads),)
 
 
-def _with_contiguous_1d_fast_path(
+def _with_contiguous_fast_path(
     kernel: Kernel,
     target: _Target,
     generic_body: str,
@@ -673,27 +673,84 @@ def _with_contiguous_1d_fast_path(
         return generic_body
 
     if not logical_infos or any(
-        info.ndim != 1
-        or info.attrs is None
-        or info.attrs.get("jagged_offsets_param")
-        or len(info.source_strides) != 1
+        info.attrs is None or info.attrs.get("jagged_offsets_param")
         for info in logical_infos
     ):
         return generic_body
 
-    stride_params = tuple(
-        info.source_strides[0]
-        for info in logical_infos
-        if not _is_one_expr(info.source_strides[0])
-    )
+    nd_path = any(len(info.source_strides) != 1 for info in logical_infos)
 
-    if not stride_params:
+    if nd_path:
+        # A flattened, ordinarily tiled pointwise domain maps each lane to
+        # the same row-major element in every tensor. Other projections can
+        # change coordinates even when their backing storage is contiguous.
+        if (
+            len(axes) != 1
+            or block_program
+            or native_block_program
+            or any(
+                len(info.source_strides) != len(info.source_shape)
+                for info in logical_infos
+            )
+            or any(not _flat_tiled_identity_layout(info) for info in logical_infos)
+            or kernel.ssa is None
+            or any(
+                not (
+                    is_pointwise_expression(op)
+                    or op.opcode == "mem.store"
+                    and not op.attrs.get("source")
+                    and not op.attrs.get("indices")
+                )
+                for op in kernel.ssa.blocks[0].operations
+            )
+        ):
+            return generic_body
+
+        reference_extent = _product(logical_infos[0].source_shape)
+        predicates = [
+            f"({_product(info.source_shape)} == {reference_extent})"
+            for info in logical_infos[1:]
+        ]
+        predicates.extend(
+            f"({stride} == {_product(info.source_shape[dim + 1 :])})"
+            for info in logical_infos
+            for dim, stride in enumerate(info.source_strides)
+        )
+    else:
+        if any(info.ndim != 1 for info in logical_infos):
+            return generic_body
+
+        predicates = [
+            f"({info.source_strides[0]} == 1)"
+            for info in logical_infos
+            if not _is_one_expr(info.source_strides[0])
+        ]
+
+    if not predicates:
         return generic_body
 
     contiguous_infos = dict(tensor_infos)
 
     for info in logical_infos:
         attrs = dict(info.attrs or {})
+
+        if nd_path:
+            template = attrs["access_templates"][0]
+            linear_index = target.index_name
+            attrs["access_templates"] = (
+                dict(template)
+                | {
+                    "linear_offset": linear_index,
+                    "offsets": (),
+                    "mask": f"({linear_index} >= 0) & "
+                    f"({linear_index} < {_product(info.source_shape)})",
+                },
+            )
+            contiguous_infos[info.name] = replace(
+                info, source_strides=("1",), attrs=attrs
+            )
+            continue
+
         replacements = {stride: "1" for stride in info.source_strides}
         attrs["source_strides"] = ("1",)
 
@@ -743,10 +800,10 @@ def _with_contiguous_1d_fast_path(
         vector_program=vector_program,
     )
     predicate = (
-        " && ".join(f"({stride} == 1)" for stride in stride_params)
+        " && ".join(predicates)
         if target.c_style_syntax
         else _left_associative_boolean_chain(
-            tuple(f"({stride} == 1)" for stride in stride_params),
+            tuple(predicates),
             operator="and",
         )
     )
@@ -764,6 +821,26 @@ def _with_contiguous_1d_fast_path(
         f"{_indent_block(contiguous_body, '    ')}\n"
         "else:\n"
         f"{_indent_block(generic_body, '    ')}"
+    )
+
+
+def _flat_tiled_identity_layout(info: _TensorInfo) -> bool:
+    attrs = info.attrs or {}
+    templates = tuple(attrs.get("access_templates", ()))
+
+    return (
+        info.ndim == 1
+        and len(info.source_shape) >= 1
+        and tuple(attrs.get("layout_operations", ())) == ("flatten", "tile")
+    ) and (
+        not attrs.get("custom_tiling")
+        and not info.view_linear_offset
+        and len(templates) == 1
+        and templates[0].get("level") == 0
+        and len(templates[0].get("shape", ())) == 1
+        and len(templates[0].get("offsets", ())) == len(info.source_shape)
+        and len(attrs.get("dtype_shapes", ())) == 1
+        and len(attrs.get("dtype_target_dims", ())) == 1
     )
 
 
