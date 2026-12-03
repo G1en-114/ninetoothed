@@ -1,3 +1,4 @@
+import os
 from dataclasses import replace
 from functools import partial
 
@@ -13,9 +14,19 @@ from ninetoothed.compiler import (
     autotune_row_reductions,
 )
 from ninetoothed.compiler.passes import PipelineSpec, default_spec
+from ninetoothed.targets import default_platform_registry
 from tests.utils import get_available_devices
 
 PASS = "ssa.group_reduction_rows"
+
+
+def _skip_unsupported_backend(backend):
+    profile = default_platform_registry().get(os.environ.get("NINETOOTHED_PLATFORM"))
+
+    if backend not in profile.backend_modes:
+        pytest.skip(
+            f"Backend {backend!r} is not supported by platform {profile.name!r}."
+        )
 
 
 def _arrangement(x, bias, out, *, rows, block_width, bias_axis=1):
@@ -100,6 +111,7 @@ def _request(
 
 @pytest.mark.parametrize("backend", ("triton", "cuda", "tilelang"))
 def test_row_reduction_selection_preserves_fallback(backend):
+    _skip_unsupported_backend(backend)
     assert PASS not in default_spec(backend).passes
     single = DEFAULT_COMPILER.compile(_request(rows=1, backend=backend))
     assert not single.artifact.metadata["ssa_schedule"]["row_group"]["enabled"]
@@ -143,6 +155,7 @@ def test_row_reduction_selection_preserves_fallback(backend):
 
 @pytest.mark.parametrize("backend", ("cuda", "tilelang"))
 def test_native_row_group_requires_proof_for_dynamic_residual_shape(backend):
+    _skip_unsupported_backend(backend)
     compilation = DEFAULT_COMPILER.compile(
         replace(
             _request(backend=backend, width=8),
@@ -184,6 +197,8 @@ def test_explicit_pipeline_cannot_claim_launch_checked_sizes(caller, option_sour
 @pytest.mark.parametrize("backend", ("triton", "cuda", "tilelang"))
 @pytest.mark.parametrize("device", get_available_devices())
 def test_row_reduction_runtime(device, backend):
+    _skip_unsupported_backend(backend)
+
     if backend == "tilelang":
         pytest.importorskip("tilelang")
 
@@ -260,6 +275,8 @@ def _read_output_application(x, bias, out):
 @pytest.mark.parametrize("backend", ("triton", "cuda", "tilelang"))
 @pytest.mark.parametrize("device", get_available_devices())
 def test_row_tuning_preserves_logical_tile(device, backend, monkeypatch):
+    _skip_unsupported_backend(backend)
+
     if backend == "tilelang":
         pytest.importorskip("tilelang")
 
