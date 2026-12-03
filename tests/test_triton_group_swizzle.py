@@ -101,6 +101,25 @@ def test_grid_stride_swizzles_each_logical_program():
     compile(source, "group_stride.py", "exec")
 
 
+def test_ascend_profile_skips_linalg_grid_stride_and_swizzle():
+    compilation = DEFAULT_COMPILER.compile(
+        CompileRequest(
+            arrangement=arrangement,
+            application=application,
+            tensors=(Tensor(2), Tensor(2), Tensor(2)),
+            backend="triton",
+            platform="ascend-910b3",
+            kernel_name="ascend_matmul",
+            num_warps=4,
+            max_num_configs=1,
+        )
+    )
+    source = compilation.artifact.primary_source
+    assert "for ninetoothed_program_id in tl.range(" not in source
+    assert "nt_swizzled_pid =" not in source
+    compile(source, "ascend_matmul.py", "exec")
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 def test_matmul_runtime_correctness():
     lhs = torch.randn((48, 64), device="cuda", dtype=torch.float16)

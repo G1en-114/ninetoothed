@@ -518,7 +518,11 @@ def create_default_platform_registry() -> PlatformRegistry:
             compute_arch="ascend910b2c",
             device_types=("npu",),
             backend_modes=_backend_modes((Target.ASCENDC,)),
-            metadata={"ascendc_max_blocks": 40},
+            metadata={
+                "ascendc_max_blocks": 40,
+                "triton_group_size_m": 1,
+                "triton_grid_limit_exclude_linalg": True,
+            },
         ),
         PlatformProfile(
             name="ascend-910b3",
@@ -537,6 +541,8 @@ def create_default_platform_registry() -> PlatformRegistry:
             metadata={
                 "triton_block_size": 512,
                 "triton_grid_limit": 65535,
+                "triton_group_size_m": 1,
+                "triton_grid_limit_exclude_linalg": True,
                 "ascendc_max_blocks": 40,
             },
         ),
@@ -557,6 +563,8 @@ def create_default_platform_registry() -> PlatformRegistry:
             metadata={
                 "triton_block_size": 512,
                 "triton_grid_limit": 65535,
+                "triton_group_size_m": 1,
+                "triton_grid_limit_exclude_linalg": True,
                 "ascendc_max_blocks": 40,
             },
         ),

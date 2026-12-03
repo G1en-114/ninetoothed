@@ -678,7 +678,10 @@ class TritonTarget(EmitterTarget):
         has_explicit_program_grid = bool(
             context.vector_program or context.block_program or context.scalar_program
         )
-        uses_grid_stride_loop = grid_limit is not None
+        uses_grid_stride_loop = grid_limit is not None and not (
+            schedule.get("granularity") == "blocked-linalg"
+            and target_metadata.get("triton_grid_limit_exclude_linalg", False)
+        )
         program_id = (
             "ninetoothed_program_id" if uses_grid_stride_loop else "tl.program_id(0)"
         )

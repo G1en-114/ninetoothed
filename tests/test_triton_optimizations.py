@@ -11,11 +11,11 @@ from ninetoothed.backends.emitters.triton_optimizations import optimize_body
 from ninetoothed.compiler import DEFAULT_COMPILER, CompileRequest
 
 
-def _optimize(body):
+def _optimize(body, *, positive_tiles=frozenset({"B"})):
     return optimize_body(
         dedent(body),
-        index_names={"index", "offsets", "B", "unknown_tile"},
-        positive_tiles={"B"},
+        index_names={"index", "offsets", "B", "unknown_tile"} | set(positive_tiles),
+        positive_tiles=set(positive_tiles),
         reserved_names={"_nt_load_0"},
     )
 
@@ -198,6 +198,109 @@ def test_2d_tile_coordinates_simplify_only_when_broadcast_axes_survive():
     assert "//" not in mask and "%" not in mask
     assert row in mask and column in mask
     assert "//" not in _optimize(f"result = (0 * 32 + {column}) // 32 + {column}")
+
+
+def test_symbolic_tile_coordinates_preserve_pointer_and_mask_axes():
+    row = "tl.arange(0, BLOCK_SIZE_0)[:, None]"
+    column = "tl.arange(0, BLOCK_SIZE_1)[None, :]"
+    linear = f"({row} * BLOCK_SIZE_1 + {column})"
+    quotient = f"{linear} // BLOCK_SIZE_1"
+    remainder = f"{linear} % BLOCK_SIZE_1"
+    tiles = {"BLOCK_SIZE_0", "BLOCK_SIZE_1"}
+    pointer = _optimize(
+        f"tl.store(out + ({quotient}) * stride_0 + ({remainder}) * stride_1, value)",
+        positive_tiles=tiles,
+    )
+    assert "// BLOCK_SIZE_1" not in pointer
+    assert "% BLOCK_SIZE_1" not in pointer
+    assert row in pointer and column in pointer
+    mask = _optimize(
+        f"mask = ({quotient} < M) & ({remainder} < N)", positive_tiles=tiles
+    )
+    assert "// BLOCK_SIZE_1" not in mask
+    assert "% BLOCK_SIZE_1" not in mask
+    assert row in mask and column in mask
+    assert "// BLOCK_SIZE_1" in _optimize(f"result = {quotient}", positive_tiles=tiles)
+    assert "// BLOCK_SIZE_1" in _optimize(
+        f"result = ptr + ({quotient}) * stride_0 + ({remainder}) * stride_1",
+        positive_tiles={"BLOCK_SIZE_0"},
+    )
+    bias = _optimize(
+        f"result = tl.load(bias + ((tl.program_id(0) % N) * BLOCK_SIZE_1 "
+        f"+ ({remainder})) * stride_0, mask=({column} < N), other=0)",
+        positive_tiles=tiles,
+    )
+    assert "% BLOCK_SIZE_1" in bias
+
+
+def test_symbolic_arange_mask_pruning_keeps_last_axis_reference():
+    row = "tl.arange(0, BLOCK_SIZE_0)[:, None]"
+    column = "tl.arange(0, BLOCK_SIZE_1)[None, :]"
+    tiles = {"BLOCK_SIZE_0", "BLOCK_SIZE_1"}
+    source = _optimize(
+        f"mask = ({row} >= 0) & ({row} < M) & ({column} >= 0) "
+        f"& ({column} < BLOCK_SIZE_1) & ({column} < N)",
+        positive_tiles=tiles,
+    )
+    assert f"{row} >= 0" not in source
+    assert f"{column} >= 0" not in source
+    assert f"{column} < BLOCK_SIZE_1" not in source
+    assert f"{row} < M" in source and f"{column} < N" in source
+    assert f"{column} < BLOCK_SIZE_1" in _optimize(
+        f"mask = ({column} >= 0) & ({column} < BLOCK_SIZE_1)",
+        positive_tiles=tiles,
+    )
+
+
+def test_scalar_zero_product_in_gemm_loop_simplifies():
+    source = _optimize(
+        "for vacc_i in range(4):\n    k_index = tl.program_id(0) % B * 0 * B + vacc_i\n"
+    )
+    assert "* 0" not in source
+    assert ast.unparse(ast.parse(source)).endswith("k_index = vacc_i")
+
+
+def test_tiled_gemm_store_has_no_vector_tile_division():
+    from tests.test_matmul import application, arrangement
+
+    compilation = DEFAULT_COMPILER.compile(
+        CompileRequest(
+            arrangement=arrangement,
+            application=application,
+            tensors=(Tensor(2), Tensor(2), Tensor(2)),
+            backend="triton",
+            max_num_configs=1,
+        )
+    )
+    source = compilation.artifact.primary_source
+    assert (
+        compilation.artifact.metadata["ssa_schedule"]["granularity"] == "blocked-linalg"
+    )
+    stores = (
+        node
+        for node in ast.walk(ast.parse(source))
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and isinstance(node.func.value, ast.Name)
+        and node.func.value.id == "tl"
+        and node.func.attr == "store"
+    )
+    pointers = [store.args[0] for store in stores]
+    assert pointers
+    assert not any(
+        isinstance(part, ast.BinOp)
+        and isinstance(part.op, (ast.FloorDiv, ast.Mod))
+        and isinstance(part.right, ast.Name)
+        and part.right.id.startswith("BLOCK_SIZE")
+        and any(
+            isinstance(inner, ast.Call)
+            and isinstance(inner.func, ast.Attribute)
+            and inner.func.attr == "arange"
+            for inner in ast.walk(part.left)
+        )
+        for pointer in pointers
+        for part in ast.walk(pointer)
+    )
 
 
 @pytest.mark.parametrize("product", ("{row} * 32", "32 * {row}"))

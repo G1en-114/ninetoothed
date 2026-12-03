@@ -218,7 +218,7 @@ class TestRegistry:
     def test_triton_contiguous_predicates_are_left_associated(self, tensor_count):
         artifact = emit(_elementwise_kernel(tensor_count), "triton")
         names = tuple(f"x{index}" for index in range(tensor_count - 1)) + ("out",)
-        predicates = tuple(f"({name}_stride_0 == 1)" for name in names)
+        predicates = tuple(f"((n == 1) | ({name}_stride_0 == 1))" for name in names)
         expected = predicates[0]
 
         for predicate in predicates[1:]:

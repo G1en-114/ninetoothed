@@ -104,7 +104,10 @@ def _shape_atoms(node, scalar_names=frozenset()):
     atoms = set()
 
     def collect(part):
-        if isinstance(part, ast.Subscript) and _arange_bound(part) is not None:
+        if (
+            isinstance(part, ast.Subscript)
+            and _arange_stop(part, scalar_names) is not None
+        ):
             atoms.add(ast.dump(part))
         elif isinstance(part, ast.Call) and _tl_intrinsic(part.func) == "arange":
             atoms.add(ast.dump(part))
@@ -125,8 +128,8 @@ def _shape_atoms(node, scalar_names=frozenset()):
     return atoms
 
 
-def _arange_bound(node):
-    """Return the exclusive positive bound of a simple zero-based arange."""
+def _arange_stop(node, positive_tiles=frozenset()):
+    """Return a proven positive stop of a simple zero-based arange."""
     while isinstance(node, ast.Subscript):
         if not _pure_axis_slice(node.slice):
             return None
@@ -139,11 +142,15 @@ def _arange_bound(node):
         and not node.keywords
         and len(node.args) == 2
         and _integer(node.args[0], 0)
-        and isinstance(node.args[1], ast.Constant)
-        and type(node.args[1].value) is int
-        and node.args[1].value > 0
     ):
-        return node.args[1].value
+        stop = node.args[1]
+
+        if (
+            isinstance(stop, ast.Constant)
+            and type(stop.value) is int
+            and stop.value > 0
+        ) or (isinstance(stop, ast.Name) and stop.id in positive_tiles):
+            return stop
     return None
 
 
@@ -162,7 +169,27 @@ class _IndexSimplifier(ast.NodeTransformer):
     def __init__(self, index_names, positive_tiles):
         self.index_names = index_names
         self.positive_tiles = positive_tiles
+        self.loop_indices = set()
         self.edits = []
+
+    def visit_For(self, node):
+        if (
+            isinstance(node.target, ast.Name)
+            and isinstance(node.iter, ast.Call)
+            and isinstance(node.iter.func, ast.Name)
+            and node.iter.func.id == "range"
+        ):
+            name = node.target.id
+            already_bound = name in self.loop_indices
+            self.loop_indices.add(name)
+            self.generic_visit(node)
+
+            if not already_bound:
+                self.loop_indices.remove(name)
+
+            return node
+
+        return self.generic_visit(node)
 
     def _shape_atoms(self, node):
         return _shape_atoms(node, self.positive_tiles)
@@ -172,7 +199,7 @@ class _IndexSimplifier(ast.NodeTransformer):
             return type(node.value) is int
 
         if isinstance(node, ast.Name):
-            return node.id in self.positive_tiles
+            return node.id in self.positive_tiles | self.loop_indices
 
         if isinstance(node, ast.Call):
             return (
@@ -202,9 +229,6 @@ class _IndexSimplifier(ast.NodeTransformer):
 
         divisor = node.right
 
-        if not (isinstance(divisor, ast.Constant) and type(divisor.value) is int):
-            return None
-
         numerator = node.left
 
         if not _binary(numerator, ast.Add):
@@ -224,16 +248,22 @@ class _IndexSimplifier(ast.NodeTransformer):
                 if (
                     _same(tile, divisor)
                     and self._index(factor)
-                    and (
-                        _integer(lane, 0)
-                        or (
-                            _arange_bound(lane) is not None
-                            and _arange_bound(lane) <= divisor.value
-                        )
-                    )
+                    and (_integer(lane, 0) or self._lane_within_tile(lane, divisor))
                 ):
                     return factor if isinstance(node.op, ast.FloorDiv) else lane
         return None
+
+    def _lane_within_tile(self, lane, divisor):
+        stop = _arange_stop(lane, self.positive_tiles)
+
+        return stop is not None and (
+            (
+                isinstance(stop, ast.Constant)
+                and isinstance(divisor, ast.Constant)
+                and stop.value <= divisor.value
+            )
+            or (isinstance(stop, ast.Name) and _same(stop, divisor))
+        )
 
     def _rewrite_coordinates(self, node):
         """Rewrite coordinates only when the enclosing expression keeps every axis."""
@@ -261,7 +291,7 @@ class _IndexSimplifier(ast.NodeTransformer):
 
     def _index(self, node):
         if isinstance(node, ast.Name):
-            return node.id in self.index_names
+            return node.id in self.index_names | self.loop_indices
 
         if isinstance(node, ast.Constant):
             return type(node.value) is int
@@ -526,16 +556,21 @@ class _IndexSimplifier(ast.NodeTransformer):
                 isinstance(left, ast.Call)
                 and _tl_intrinsic(left.func) == "program_id"
                 and not left.keywords
-            ) or _arange_bound(left) is not None
+            ) or _arange_stop(left, self.positive_tiles) is not None
 
-        bound = _arange_bound(left)
+        bound = _arange_stop(left, self.positive_tiles)
 
         return (
             bound is not None
             and isinstance(op, ast.Lt)
-            and isinstance(right, ast.Constant)
-            and type(right.value) is int
-            and right.value >= bound
+            and (
+                isinstance(bound, ast.Constant)
+                and isinstance(right, ast.Constant)
+                and type(right.value) is int
+                and right.value >= bound.value
+                or isinstance(bound, ast.Name)
+                and _same(bound, right)
+            )
         )
 
     def visit_BinOp(self, node):
