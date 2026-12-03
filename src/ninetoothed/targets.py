@@ -533,7 +533,7 @@ def create_default_platform_registry() -> PlatformRegistry:
                 Target.TRITON.value: frozenset({"dtype.fp8", "math.pow"})
             },
             constraints={"compiler_options": {"triton": {"max_num_configs": 1}}},
-            metadata={"triton_block_size": 512},
+            metadata={"triton_block_size": 512, "triton_grid_limit": 65535},
         ),
         PlatformProfile(
             name="ascend-910b4",
@@ -549,7 +549,7 @@ def create_default_platform_registry() -> PlatformRegistry:
                 Target.TRITON.value: frozenset({"math.pow"})
             },
             constraints={"compiler_options": {"triton": {"max_num_configs": 1}}},
-            metadata={"triton_block_size": 512},
+            metadata={"triton_block_size": 512, "triton_grid_limit": 65535},
         ),
         PlatformProfile(
             name="iluvatar-bi-v150",

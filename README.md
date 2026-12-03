@@ -67,6 +67,14 @@ tensors = (Tensor(2), Tensor(2), Tensor(2))
 kernel = ninetoothed.make(arrangement, application, tensors)
 ```
 
+### Ascend Triton launch limits
+
+The `ascend-910b3` and `ascend-910b4` profiles cap the Triton launch grid using
+grid-stride loops for flat schedules and supported layout transfers. Explicit
+scalar, vector, and block program schedules (including row-vector reductions)
+still launch the full logical grid. If such a launch exceeds the backend's
+grid limit, split the workload into smaller launches.
+
 ## Useful Links
 
 - [NineToothed Documentation](https://ninetoothed.org/)

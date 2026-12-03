@@ -482,6 +482,31 @@ def test_platform_profiles_apply_declared_compiler_constraints(compiler_registry
     assert "block = 512" in block.artifact.primary_source
 
 
+@pytest.mark.parametrize("platform", ("ascend-910b3", "ascend-910b4"))
+def test_ascend_triton_profiles_bound_flat_launch_grid(platform):
+    profile = default_platform_registry().get(platform)
+    assert profile.metadata["triton_grid_limit"] == 65535
+    assert profile.metadata["triton_block_size"] == 512
+
+    compilation = DEFAULT_COMPILER.compile(
+        CompileRequest(
+            arrangement=_arrangement,
+            application=_application,
+            tensors=(Tensor(1), Tensor(1), Tensor(1)),
+            backend="triton",
+            platform=platform,
+        )
+    )
+
+    source = compilation.artifact.primary_source
+    assert "block = 512" in source
+    assert "for ninetoothed_program_id in tl.range(tl.program_id(0)," in source
+    assert ", tl.num_programs(0)):" in source
+    assert "grid = (min(triton.cdiv(" in source
+    assert "max(1, 65535 // _ninetoothed_num_warps)),)" in source
+    assert "if _ninetoothed_num_warps > 65535:" in source
+
+
 def test_dot_operand_coercion_is_driven_by_profile_metadata(compiler_registry):
     coerced_profile = PlatformProfile(
         name="coerced-dot",
