@@ -712,18 +712,29 @@ def _with_contiguous_fast_path(
             for info in logical_infos[1:]
         ]
         predicates.extend(
-            f"({stride} == {_product(info.source_shape[dim + 1 :])})"
+            predicate
             for info in logical_infos
             for dim, stride in enumerate(info.source_strides)
+            if (
+                predicate := _dense_stride_predicate(
+                    target,
+                    info.source_shape[dim],
+                    stride,
+                    _product(info.source_shape[dim + 1 :]),
+                )
+            )
         )
     else:
         if any(info.ndim != 1 for info in logical_infos):
             return generic_body
 
         predicates = [
-            f"({info.source_strides[0]} == 1)"
+            _dense_stride_predicate(
+                target, info.source_shape[0], info.source_strides[0], "1"
+            )
             for info in logical_infos
             if not _is_one_expr(info.source_strides[0])
+            and not _is_one_expr(info.source_shape[0])
         ]
 
     if not predicates:
@@ -822,6 +833,30 @@ def _with_contiguous_fast_path(
         "else:\n"
         f"{_indent_block(generic_body, '    ')}"
     )
+
+
+def _dense_stride_predicate(target, size, stride, trailing):
+    """Return when ``stride`` is row-major dense for a dimension of ``size``.
+
+    A dimension of size one only ever has coordinate zero, so its stride is
+    never multiplied by a nonzero index and may be anything, as in PyTorch's
+    contiguity check.  Return ``None`` when nothing needs checking.
+
+    Triton specializes integer arguments equal to one as constants, so a
+    size comparison can be a Python ``bool``; the bitwise ``|`` combines it
+    with a runtime comparison where ``or`` would require both to be tensors.
+    """
+    if _is_one_expr(size):
+        return None
+
+    dense = f"({stride} == {trailing})"
+
+    if _static_integer(size) is not None:
+        return dense
+
+    if target.c_style_syntax:
+        return f"(({size} == 1) || {dense})"
+    return f"(({size} == 1) | {dense})"
 
 
 def _flat_tiled_identity_layout(info: _TensorInfo) -> bool:
