@@ -13,6 +13,13 @@ These limits are candidate controls, not an automatic tuning policy.
 
 Only FP32 reductions with explicit axes are scheduled. Parallel summation can
 change rounding relative to the serial fallback; it is not bitwise equivalent.
+
+A row-vector reduction whose arranged rows are a power-of-two meta block size,
+as in ``x.tile((BLOCK, -1))`` with a small static row width, is also accepted
+for the Triton default schedule (see ``parallel_block_rows``): each program then
+reduces a ``(BLOCK, next_power_of_2(width))`` block instead of one row.  The row
+budget uses the meta-parameter's upper bound, and columns padded past the width
+are replaced by the reduction identity before every reduction.
 """
 
 from dataclasses import replace
@@ -21,6 +28,11 @@ from math import prod
 from ninetoothed.backends.core import Target
 from ninetoothed.compiler.passes import LANGUAGE_SPECIFIC, Pass
 from ninetoothed.dtype import normalize_dtype
+from ninetoothed.naming import is_meta
+
+#: Element budget of one ``(BLOCK, padded width)`` block for meta row blocks;
+#: e.g. 1024 rows of a width padded to 8.
+MAX_PARALLEL_BLOCK_ELEMENTS = 8192
 
 _OPERATIONS = frozenset(
     {
@@ -105,6 +117,11 @@ def analyze_block_reductions(program, context, *, allow_row_vector=False):
     }
 
     if reason is None:
+        rows = parallel_block_rows(schedule, context) if allow_row_vector else None
+
+        if rows is not None:
+            result["parallel_block"] = rows
+
         group = schedule.get("row_group", {}) if allow_row_vector else {}
         constraints = tuple(
             dict.fromkeys(
@@ -177,9 +194,10 @@ def _rejection(
     total_elements = 0
     group = schedule.get("row_group", {}) if allow_row_vector else {}
     reduction = schedule.get("reduction", {})
+    rows = parallel_block_rows(schedule, context) if allow_row_vector else None
 
     for value in values.values():
-        shape = _static_shape(value.type.shape)
+        shape = _block_shape(value.type.shape, rows)
 
         if shape is None or len(shape) > 2:
             return "requires static rank-zero, rank-one, or rank-two values"
@@ -188,6 +206,14 @@ def _rejection(
             return "requires power-of-two block dimensions"
 
         elements = prod(shape)
+
+        if rows is not None:
+            if elements > MAX_PARALLEL_BLOCK_ELEMENTS:
+                return "parallel row block element budget exceeded"
+
+            total_elements += elements
+
+            continue
 
         if group.get("enabled") and group.get("groups_per_tile", 1) > 1:
             parallel_axis = reduction["parallel_axes"][0]
@@ -204,6 +230,21 @@ def _rejection(
 
     if total_elements > max_total_elements:
         return "total value element budget exceeded"
+
+    if (
+        rows is not None
+        and rows["padded_width"] != rows["width"]
+        and any(op.opcode == "tensor.view" for op in operations)
+    ):
+        # A view would reshape the padded block with the unpadded width.
+        return "padded row blocks do not support views"
+
+    if rows is not None and rows["padded_width"] != rows["width"]:
+        stored = tuple(map(str, values[store.operands[0]].type.shape))
+
+        if stored not in {(rows["rows"],), (rows["rows"], "1")}:
+            # Padded columns of a stored row would address the next row.
+            return "padded row blocks must store one value per row"
 
     for op in operations:
         if op.opcode == "tensor.view":
@@ -451,6 +492,89 @@ def _validated_program_domains(reduction):
         groups.append(pair)
 
     return frozenset(groups[0]) if len(groups) == 1 else frozenset()
+
+
+def parallel_block_rows(schedule, context):
+    """Describe a row-vector reduction over a meta block of rows, or ``None``.
+
+    The single parallel axis must be axis 0 and a power-of-two meta-parameter
+    with a known upper bound, and the reduced axis the last of a static rank-two
+    ``(rows, width)`` value domain; such a schedule keeps one program per row.
+    """
+    reduction = schedule.get("reduction", {})
+
+    if reduction.get("mode") != "row-vector" or schedule.get("row_group", {}).get(
+        "enabled"
+    ):
+        return None
+
+    parallel = tuple(map(str, reduction.get("parallel_shape", ())))
+    value_shape = tuple(map(str, reduction.get("value_shape", ())))
+
+    if (
+        len(parallel) != 1
+        or tuple(reduction.get("parallel_axes", ())) != (0,)
+        or reduction.get("axis") != 1
+        or len(value_shape) != 2
+        or value_shape[0] != parallel[0]
+        or not is_meta(parallel[0])
+    ):
+        return None
+
+    try:
+        width = int(value_shape[1])
+    except ValueError:
+        return None
+
+    domain = dict(context.kernel_metadata.get("meta_domains", {})).get(parallel[0])
+
+    if not domain or not domain.get("power_of_two"):
+        return None
+
+    upper = domain.get("upper")
+
+    if (
+        isinstance(upper, bool)
+        or not isinstance(upper, int)
+        or upper < 1
+        or upper & (upper - 1)
+        or width < 1
+    ):
+        return None
+
+    return {
+        "rows": parallel[0],
+        "max_rows": upper,
+        "width": width,
+        "padded_width": 1 << (width - 1).bit_length(),
+    }
+
+
+def _block_shape(shape, rows):
+    """Return the static block shape, sizing meta rows and padding the width."""
+    if rows is None:
+        return _static_shape(shape)
+
+    dimensions = []
+
+    for axis in map(str, shape):
+        if axis == rows["rows"]:
+            dimensions.append(rows["max_rows"])
+        elif (
+            axis == str(rows["width"])
+            and len(shape) == 2
+            and str(shape[0]) == rows["rows"]
+        ):
+            dimensions.append(rows["padded_width"])
+        else:
+            dimensions.append(_static_shape((axis,)))
+
+            if dimensions[-1] is None:
+                return None
+
+            dimensions[-1] = dimensions[-1][0]
+
+    return tuple(dimensions)
 
 
 def _static_shape(shape):

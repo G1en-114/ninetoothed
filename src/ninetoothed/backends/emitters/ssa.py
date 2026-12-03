@@ -933,7 +933,9 @@ def _render_body(
     )
 
     if block_program:
-        coordinate_exprs = target.block_coords(axes)
+        coordinate_exprs = target.block_coords(
+            _padded_block_axes(axes, kernel.ssa.metadata.get("schedule", {}))
+        )
         group = kernel.ssa.metadata.get("schedule", {}).get("row_group", {})
 
         if group.get("enabled") and group.get("groups_per_tile", 1) > 1:
@@ -1446,6 +1448,20 @@ def _emit_value(name: str, ctx: _EmitContext) -> str:
         if ctx.block_program:
             operator = op.opcode[len("reduce.") :]
             operand = _emit_value(op.operands[0], ctx)
+            padding = _padded_width_mask(op.operands[0], ctx)
+
+            if padding is not None:
+                # Padded columns alias the next row; drop them from the result.
+                if op.results[0].type.dtype is None:
+                    identity = ctx.target.reduction_identity(
+                        f"({operand}).dtype", operator, "()"
+                    )
+                else:
+                    identity = _reduction_identity(
+                        operator, op.results[0].type, ctx.target
+                    )
+
+                operand = ctx.target.where(padding, operand, identity)
 
             if (
                 ctx.kernel.ssa.metadata.get("schedule", {})
@@ -3061,12 +3077,54 @@ def _offset_value_coords(
     return _coords_from_linear(ctx.inner_index_expr, shape, ctx.target)
 
 
+def _parallel_block(schedule) -> Mapping[str, Any] | None:
+    block = schedule.get("block_reductions", {}) if schedule else {}
+
+    return block.get("parallel_block") if block.get("enabled") else None
+
+
+def _padded_block_axes(axes: tuple[str, ...], schedule) -> tuple[str, ...]:
+    """Pad a meta row block's static width to the power of two it is laid on.
+
+    Only the block coordinates use the padded width; linear indices keep the
+    real width, so a padded column addresses the next row and is masked out
+    of every reduction by ``_padded_width_mask``.
+    """
+    rows = _parallel_block(schedule)
+
+    if (
+        rows is None
+        or rows["padded_width"] == rows["width"]
+        or len(axes) != 2
+        or str(axes[0]) != rows["rows"]
+        or str(axes[1]) != str(rows["width"])
+    ):
+        return axes
+
+    return (axes[0], str(rows["padded_width"]))
+
+
+def _padded_width_mask(name: str, ctx: _EmitContext) -> str | None:
+    """Return the in-width mask of a padded ``(rows, width)`` block value."""
+    axes = _value_axes(name, ctx)
+    schedule = ctx.program.metadata.get("schedule", {})
+
+    if _padded_block_axes(axes, schedule) == axes:
+        return None
+
+    return f"({_current_coords(axes, ctx)[1]} < {axes[1]})"
+
+
 def _current_coords(axes: tuple[str, ...], ctx: _EmitContext) -> tuple[str, ...]:
     if not axes:
         return ()
 
     if ctx.block_program:
-        coords = list(ctx.target.block_coords(axes))
+        coords = list(
+            ctx.target.block_coords(
+                _padded_block_axes(axes, ctx.program.metadata.get("schedule", {}))
+            )
+        )
         group = ctx.program.metadata.get("schedule", {}).get("row_group", {})
 
         if group.get("enabled") and group.get("groups_per_tile", 1) > 1:

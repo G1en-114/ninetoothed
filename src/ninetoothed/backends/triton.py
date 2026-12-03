@@ -5,6 +5,7 @@ by operator family before emitting code; it delegates to the unified SSA
 emitter, whose dispatch unit is a single SSA operation.
 """
 
+import os
 from typing import TYPE_CHECKING, Any, Mapping
 
 from ninetoothed.backends.core import (
@@ -47,6 +48,11 @@ class TritonBackend(Backend):
 class TritonOptimizeSchedule(OptimizeSchedule):
     name = "ssa.triton.optimize_schedule"
     supported_backends = (Target.TRITON,)
+
+    def run(self, program, context):
+        program = super().run(program, context)
+
+        return _with_parallel_block_reductions(program, context)
 
     def lower_row_group(self, program, schedule, context):
         from ninetoothed.backends.triton_reductions import analyze_block_reductions
@@ -163,6 +169,47 @@ class TritonOptimizeSchedule(OptimizeSchedule):
                 return {"schedule": {"num_warps": (4, 8, 1), "num_stages": 1}}
             return {"schedule": {"num_warps": 4}}
         return {"schedule": {"num_warps": 4}}
+
+
+#: Set to ``0`` to keep one program per row for meta row blocks.
+PARALLEL_BLOCK_VARIABLE = "NINETOOTHED_PARALLEL_BLOCK_REDUCTIONS"
+
+
+def _with_parallel_block_reductions(program, context):
+    """Reduce a meta block of rows per program instead of one row per program.
+
+    A row-vector reduction over ``x.tile((BLOCK, -1))`` keeps the arranged
+    ``BLOCK`` rows as separate programs.  When the shared block legality and
+    budget checks accept the ``(BLOCK, padded width)`` domain, the schedule
+    switches to the block program, which reduces all rows of a tile at once.
+    """
+    from dataclasses import replace
+
+    from ninetoothed.backends.triton_reductions import (
+        analyze_block_reductions,
+        parallel_block_rows,
+    )
+
+    if os.environ.get(PARALLEL_BLOCK_VARIABLE, "1") == "0":
+        return program
+
+    schedule = dict(program.metadata.get("schedule", {}))
+
+    if (
+        schedule.get("granularity") != "parallel-reduction"
+        or schedule.get("block_reductions", {}).get("enabled")
+        or parallel_block_rows(schedule, context) is None
+    ):
+        return program
+
+    analysis = analyze_block_reductions(program, context, allow_row_vector=True)
+
+    if not analysis["enabled"]:
+        return program
+
+    schedule["block_reductions"] = analysis
+
+    return replace(program, metadata=dict(program.metadata) | {"schedule": schedule})
 
 
 def register_ssa_passes(registry: "Registry") -> None:
