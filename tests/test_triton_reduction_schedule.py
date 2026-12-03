@@ -142,6 +142,44 @@ def _request():
     )
 
 
+@pytest.mark.parametrize(
+    "dtype, expected_dtype",
+    (
+        (torch.float16, torch.float32),
+        (torch.bfloat16, torch.float32),
+        (torch.float32, torch.float32),
+        (torch.float64, torch.float64),
+        (torch.int64, torch.int64),
+    ),
+)
+def test_triton_exp_input_upcast(dtype, expected_dtype):
+    compilation = DEFAULT_COMPILER.compile(_request())
+    source = ast.parse(compilation.artifact.primary_source)
+    helpers = {
+        node.name: node
+        for node in source.body
+        if isinstance(node, ast.FunctionDef)
+        and node.name in {"_nt_cast_like", "_nt_exp_input"}
+    }
+    assert not any(
+        isinstance(node, ast.BoolOp) for node in ast.walk(helpers["_nt_exp_input"])
+    )
+
+    for helper in helpers.values():
+        helper.decorator_list = []
+
+    namespace = {"tl": torch}
+    module = ast.Module(body=list(helpers.values()), type_ignores=[])
+    exec(compile(module, "<triton helpers>", "exec"), namespace)
+    value = torch.tensor([-2, 0, 3], dtype=dtype, device="cpu")
+    result = namespace["_nt_exp_input"](value)
+
+    torch.testing.assert_close(result, value.to(expected_dtype), rtol=0, atol=0)
+
+    if dtype == expected_dtype:
+        assert result is value
+
+
 def test_reduction_domain_selects_triton_row_vector_schedule():
     compilation = DEFAULT_COMPILER.compile(_request())
     metadata = compilation.artifact.metadata["ssa_metadata"]
