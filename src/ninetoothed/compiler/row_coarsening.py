@@ -33,6 +33,7 @@ from dataclasses import dataclass, replace
 from typing import Any
 
 from ninetoothed.backends.core import Target
+from ninetoothed.naming import is_meta
 
 ENVIRONMENT_VARIABLE = "NINETOOTHED_ROW_COARSENING"
 ELEMENTS_VARIABLE = "NINETOOTHED_ROW_COARSENING_ELEMENTS"
@@ -139,15 +140,24 @@ class RowWidthSpecialization:
 
     request: Any
     bindings: tuple[tuple[str, str, int], ...]
+    meta_symbols: tuple[str, ...] = ()
+    max_width: int | None = None
 
 
 def row_width_specialization(request, compilation):
     """Return how to specialize a symbolic-width row reduction, or ``None``.
 
     The kernel must qualify for coarsening in every way except a static row
-    width, and that width must be the size of a tensor argument.  A width set
-    by a meta-parameter is not a size of the data: binding it would change
-    the arrangement, not refine it, so such kernels are not specialized.
+    width, and that width must be the size of a tensor argument.
+
+    A width set by a power-of-two meta-parameter, as in ``x.tile((1, BLOCK))``
+    with a per-row ``out.tile((1,))``, only launches when the row fits one
+    tile: a narrower tile gives the input more tiles than the output and fails
+    the launch-time domain check.  Binding the meta-parameter to the row's own
+    width is then that same single-tile computation.  The row tensors' sizes
+    are bound with it, so the specialized kernel's launch contract rejects any
+    other width, and widths above the meta-parameter's upper bound, which no
+    tuning candidate accepts, are not specialized.
     """
     if not _unit_row_reduction(request, compilation) or _row_extent(compilation):
         return None
@@ -165,6 +175,10 @@ def row_width_specialization(request, compilation):
     extent = str(
         compilation.artifact.metadata["ssa_schedule"]["reduction"].get("extent")
     )
+
+    if is_meta(extent):
+        return _meta_width_specialization(request, compilation, extent, shapes)
+
     symbols = [extent]
 
     for tensor in compilation.kernel.tensors:
@@ -191,10 +205,58 @@ def row_width_specialization(request, compilation):
     )
 
 
-def specialized_width(widths, parameters):
+def _meta_width_specialization(request, compilation, extent, shapes):
+    domain = dict(compilation.kernel.metadata.get("meta_domains", {})).get(extent)
+
+    if (
+        not domain
+        or not domain.get("power_of_two")
+        or isinstance(domain.get("upper"), bool)
+        or not isinstance(domain.get("upper"), int)
+    ):
+        return None
+
+    symbols = []
+
+    for tensor in compilation.kernel.tensors:
+        attrs = tensor.attrs
+        shape = tuple(map(str, attrs.get("application_shape", ())))
+        source = tuple(map(str, attrs.get("source_shape", ())))
+
+        if tuple(attrs.get("layout_operations") or ()) != ("tile",):
+            continue
+
+        if extent in shape:
+            # Only a 2-D row tensor tiled ``(1, extent)`` is understood.
+            if (
+                attrs.get("source_ndim") != 2
+                or shape != ("1", extent)
+                or len(source) != 2
+                or source[1] not in shapes
+            ):
+                return None
+
+            if source[1] not in symbols:
+                symbols.append(source[1])
+
+    if not symbols:
+        return None
+
+    return RowWidthSpecialization(
+        request=request,
+        bindings=tuple(
+            (symbol, shapes[symbol].source, shapes[symbol].dim) for symbol in symbols
+        ),
+        meta_symbols=(extent,),
+        max_width=domain["upper"],
+    )
+
+
+def specialized_width(widths, parameters, max_width=None):
     """Return the common row width to specialize for, if it would coarsen.
 
-    ``parameters`` are the ``coarsening_parameters`` of the target.
+    ``parameters`` are the ``coarsening_parameters`` of the target, and
+    ``max_width`` an upper bound on the width, if any.
     """
     if not widths or any(width != widths[0] for width in widths):
         return None
@@ -202,6 +264,9 @@ def specialized_width(widths, parameters):
     width = widths[0]
 
     if isinstance(width, bool) or not isinstance(width, int):
+        return None
+
+    if max_width is not None and width > max_width:
         return None
 
     return width if _rows_for_width(width, parameters) is not None else None
@@ -216,9 +281,11 @@ def compile_width_specialization(specialization, width):
     from ninetoothed.compiler.driver import DEFAULT_COMPILER
 
     request = specialization.request
-    values = dict(request.specialization_values or {}) | {
-        symbol: width for symbol, _source, _dim in specialization.bindings
-    }
+    values = (
+        dict(request.specialization_values or {})
+        | {symbol: width for symbol, _source, _dim in specialization.bindings}
+        | dict.fromkeys(specialization.meta_symbols, width)
+    )
     compilation = DEFAULT_COMPILER.compile(
         replace(request, specialization_values=values)
     )

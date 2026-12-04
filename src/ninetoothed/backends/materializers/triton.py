@@ -317,7 +317,11 @@ def _row_width_dispatch(launch, compilation, specialization):
 
     def launch_with_width(*args, **kwargs):
         observed = widths(args, kwargs)
-        width = None if observed is None else specialized_width(observed, parameters)
+        width = (
+            None
+            if observed is None
+            else specialized_width(observed, parameters, specialization.max_width)
+        )
         variant = None if width is None else specialized(width)
 
         if variant is None:

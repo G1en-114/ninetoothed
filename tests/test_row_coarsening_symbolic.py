@@ -1,5 +1,7 @@
 """Full-row reductions coarsen once their launch-time width is known."""
 
+import functools
+
 import pytest
 import torch
 
@@ -216,11 +218,17 @@ def test_full_row_reductions_record_a_width_specialization(case):
         assert {source for _, source, _ in specialization.bindings} == {"x", "out"}
 
 
-def test_meta_parameter_widths_are_not_specialized():
-    # Binding a block-size meta-parameter would change the arrangement.
+def test_meta_parameter_widths_record_a_width_specialization():
+    # A row only launches when it fits one `(1, BLOCK)` tile, so the width
+    # is bound together with the meta-parameter.
     compilation = _compile(_meta_width_arrangement, _row_sum, (Tensor(2), Tensor(1)))
+    specialization = compilation.row_width_specialization
 
-    assert compilation.row_width_specialization is None
+    assert specialization is not None
+    assert len(specialization.meta_symbols) == 1
+    assert "BLOCK_SIZE" in specialization.meta_symbols[0]
+    assert specialization.max_width == 1024
+    assert [(source, dim) for _, source, dim in specialization.bindings] == [("x", 1)]
 
 
 def test_static_widths_keep_compile_time_coarsening():
@@ -374,3 +382,157 @@ def test_disabled_coarsening_launches_without_dispatch(device, monkeypatch):
 
     torch.testing.assert_close(out, x.sum(dim=1))
     assert _variants(kernel) is None
+
+
+def _row_max(x, out):
+    out = ntl.max(x, axis=1)  # noqa: F841
+
+
+def _row_norm(x, out):
+    value = x.to(ntl.float32)
+    out = ntl.sqrt(ntl.sum(value * value, axis=1))  # noqa: F841
+
+
+def _row_any(x, out):
+    out = ntl.max(x, axis=1) != 0.0  # noqa: F841
+
+
+def _meta_full_row_arrangement(x, out):
+    return x.tile((1, BLOCK)), out.tile((1, BLOCK))
+
+
+def _row_scale(x, out):
+    out = x / ntl.max(x, axis=1)[:, None]  # noqa: F841
+
+
+META_CASES = {
+    "vector_norm": (_row_norm, lambda x: x.float().pow(2).sum(dim=1).sqrt()),
+    "amax": (_row_max, lambda x: x.float().amax(dim=1)),
+    "any": (_row_any, lambda x: x.ne(0).any(dim=1)),
+}
+
+
+def test_meta_width_specialization_binds_the_row_size():
+    specialization = _compile(
+        _meta_width_arrangement, _row_sum, (Tensor(2), Tensor(1))
+    ).row_width_specialization
+    compilation = compile_width_specialization(specialization, 32)
+    source_shape = next(
+        tensor["attrs"]["source_shape"]
+        for tensor in compilation.artifact.metadata["tensors"]
+        if tensor["name"] == "x"
+    )
+
+    assert compilation.artifact.metadata["row_coarsening"] == {"rows": 32}
+    # The bound size makes the launch contract reject any other width.
+    assert str(source_shape[1]) == "32"
+
+
+@pytest.mark.parametrize(
+    ("width", "max_width", "expected"),
+    ((32, 1024, 32), (512, 1024, 512), (64, 32, None), (1024, 1024, None)),
+)
+def test_meta_widths_stay_within_the_meta_domain(width, max_width, expected):
+    assert specialized_width([width], PARAMETERS, max_width) == expected
+
+
+def test_meta_widths_with_full_row_outputs_bind_every_row_tensor():
+    specialization = _compile(
+        _meta_full_row_arrangement, _row_scale, (Tensor(2), Tensor(2))
+    ).row_width_specialization
+
+    assert specialization is not None
+    assert {source for _, source, _ in specialization.bindings} == {"x", "out"}
+
+
+@functools.cache
+def _meta_kernel(case):
+    # All candidates: a row wider than the sampled block sizes would not
+    # launch even without specialization.
+    return ninetoothed.make(
+        _meta_width_arrangement,
+        META_CASES[case][0],
+        (Tensor(2), Tensor(1)),
+        kernel_name=f"meta_width_{case}",
+    )
+
+
+@pytest.mark.parametrize("device", get_available_devices())
+@pytest.mark.parametrize("dtype", (torch.float32, torch.float16))
+@pytest.mark.parametrize("rows", (1, 3, 63, 64, 1000))
+@pytest.mark.parametrize("width", (16, 32, 33, 64, 200, 512))
+@pytest.mark.parametrize("case", META_CASES)
+def test_meta_width_kernels_match_torch(device, dtype, rows, width, case):
+    kernel = _meta_kernel(case)
+    x = torch.randn((rows, width), device=device, dtype=dtype)
+
+    if case == "any":
+        # Leave some rows all zero so both results occur.
+        x[::3] = 0
+        out = torch.ones((rows,), device=device, dtype=torch.bool)
+    else:
+        out = torch.full((rows,), float("nan"), device=device, dtype=dtype)
+
+    kernel(x, out)
+
+    expected = META_CASES[case][1](x)
+
+    if case == "any":
+        assert torch.equal(out, expected)
+    else:
+        tolerance = (
+            {"atol": 1e-4, "rtol": 1e-5}
+            if dtype == torch.float32
+            else {"atol": 0.5, "rtol": 1e-2}
+        )
+        torch.testing.assert_close(out.float(), expected, **tolerance)
+
+    variants = _variants(kernel)
+
+    if width in (32, 64, 512):
+        assert "row_coarsening" in variants[width]._compilation.artifact.metadata
+    elif width == 16:
+        # Below the meta-parameter's lower bound: the original kernel runs.
+        assert variants.get(width) is None
+    else:
+        assert width not in variants
+
+
+@pytest.mark.parametrize("device", get_available_devices())
+def test_meta_width_variants_are_kept_per_width(device):
+    kernel = ninetoothed.make(
+        _meta_width_arrangement,
+        _row_max,
+        (Tensor(2), Tensor(1)),
+        kernel_name="meta_width_per_width",
+    )
+
+    for width in (32, 64, 32, 33, 64):
+        x = torch.randn((100, width), device=device)
+        out = torch.full((100,), float("nan"), device=device)
+
+        kernel(x, out)
+
+        torch.testing.assert_close(out, x.amax(dim=1))
+
+    assert {width for width, variant in _variants(kernel).items() if variant} == {
+        32,
+        64,
+    }
+
+
+@pytest.mark.parametrize("device", get_available_devices())
+@pytest.mark.parametrize("width", (32, 48))
+def test_meta_width_full_row_outputs_match_torch(device, width):
+    kernel = ninetoothed.make(
+        _meta_full_row_arrangement,
+        _row_scale,
+        (Tensor(2), Tensor(2)),
+        kernel_name="meta_width_scale",
+    )
+    x = torch.rand((77, width), device=device) + 0.5
+    out = torch.full_like(x, float("nan"))
+
+    kernel(x, out)
+
+    torch.testing.assert_close(out, x / x.amax(dim=1, keepdim=True))
