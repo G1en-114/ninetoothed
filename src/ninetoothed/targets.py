@@ -522,6 +522,7 @@ def create_default_platform_registry() -> PlatformRegistry:
                 "ascendc_max_blocks": 40,
                 "triton_group_size_m": 1,
                 "triton_grid_limit_exclude_linalg": True,
+                "triton_parallel_block_max_elements": 2048,
             },
         ),
         PlatformProfile(
@@ -544,6 +545,7 @@ def create_default_platform_registry() -> PlatformRegistry:
                 "triton_group_size_m": 1,
                 "triton_grid_limit_exclude_linalg": True,
                 "ascendc_max_blocks": 40,
+                "triton_parallel_block_max_elements": 2048,
             },
         ),
         PlatformProfile(
@@ -566,6 +568,7 @@ def create_default_platform_registry() -> PlatformRegistry:
                 "triton_group_size_m": 1,
                 "triton_grid_limit_exclude_linalg": True,
                 "ascendc_max_blocks": 40,
+                "triton_parallel_block_max_elements": 2048,
             },
         ),
         PlatformProfile(

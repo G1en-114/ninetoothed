@@ -729,6 +729,20 @@ def test_ascendc_profiles_default_to_forty_blocks(platform):
     assert metadata["triton_grid_limit_exclude_linalg"] is True
 
 
+@pytest.mark.parametrize("platform", ("ascend-910b2c", "ascend-910b3", "ascend-910b4"))
+def test_ascend_profiles_cap_parallel_row_blocks(platform):
+    metadata = default_platform_registry().get(platform).metadata
+    assert metadata["triton_parallel_block_max_elements"] == 2048
+
+
+@pytest.mark.parametrize(
+    "platform", ("generic", "nvidia-a100", "nvidia-h100", "metax-c550")
+)
+def test_other_profiles_keep_the_default_row_block_budget(platform):
+    metadata = default_platform_registry().get(platform).metadata
+    assert "triton_parallel_block_max_elements" not in metadata
+
+
 def test_dot_operand_coercion_is_driven_by_profile_metadata(compiler_registry):
     coerced_profile = PlatformProfile(
         name="coerced-dot",

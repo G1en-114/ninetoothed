@@ -9,8 +9,18 @@ import triton.runtime.jit as jit
 import ninetoothed
 import ninetoothed.language as ntl
 from ninetoothed import Tensor, block_size
+from ninetoothed.backends.core import Target
 from ninetoothed.backends.triton import PARALLEL_BLOCK_VARIABLE
+from ninetoothed.backends.triton_reductions import (
+    MAX_PARALLEL_BLOCK_ELEMENTS,
+    PARALLEL_BLOCK_PROFILE_KEY,
+)
 from ninetoothed.compiler import DEFAULT_COMPILER, CompileRequest
+from ninetoothed.targets import (
+    PlatformProfile,
+    create_default_platform_registry,
+    resolve_target_context,
+)
 from tests.utils import get_available_devices
 
 BLOCK = block_size()
@@ -68,14 +78,14 @@ def _tensors(width, ndim=2):
     return Tensor(shape=shape), Tensor(ndim - 1)
 
 
-def _compile(arrangement, application, tensors):
+def _compile(arrangement, application, tensors, platform="generic"):
     return DEFAULT_COMPILER.compile(
         CompileRequest(
             arrangement=arrangement,
             application=application,
             tensors=tensors,
             backend="triton",
-            platform="generic",
+            platform=platform,
             kernel_name="parallel_block_reduction",
         )
     )
@@ -149,13 +159,23 @@ def test_ineligible_kernels_keep_the_row_vector_schedule(monkeypatch):
     )
     assert modes == {"vector"}
 
-    # A row block that exceeds the element budget.
-    _, modes = _schedule(_compile(_rows, _row_sum, _tensors(33)))
+    # Even the smallest row block (32 rows) of a width padded to 512
+    # exceeds the element budget.
+    _, modes = _schedule(_compile(_rows, _row_sum, _tensors(300)))
     assert modes == {"vector"}
 
     monkeypatch.setenv(PARALLEL_BLOCK_VARIABLE, "0")
     _, modes = _schedule(_compile(_rows, _row_sum, _tensors(4)))
     assert modes == {"vector"}
+
+
+def test_wide_rows_cap_the_row_block_instead_of_rejecting():
+    # A width of 33 pads to 64 columns; 8192 elements leave 128 rows.
+    compilation = _compile(_rows, _row_sum, _tensors(33))
+    block, candidates = _row_candidates(compilation)
+
+    assert block["max_rows"] == 128
+    assert max(candidates) == 128
 
 
 def test_unpadded_views_are_allowed():
@@ -250,3 +270,127 @@ def test_launches_one_program_per_row_block(device, monkeypatch):
     torch.testing.assert_close(out, x.sum(dim=1), atol=1e-5, rtol=1e-5)
     # Every tuning candidate covers at least 32 rows per program.
     assert grids and all(int(grid[0]) <= 4096 // 32 for grid in grids)
+
+
+@pytest.fixture
+def budget_profile(monkeypatch):
+    """Register a CUDA Triton profile with a given row block budget."""
+    registry = create_default_platform_registry()
+
+    def register(max_elements):
+        name = f"row-block-budget-{max_elements}"
+        registry.register(
+            PlatformProfile(
+                name=name,
+                device_types=("cuda",),
+                backend_modes={Target.TRITON.value: frozenset({"jit"})},
+                metadata={PARALLEL_BLOCK_PROFILE_KEY: max_elements},
+            )
+        )
+
+        return name
+
+    def resolve(backend, *, platform=None, compute_arch=None):
+        return resolve_target_context(
+            backend, platform=platform, compute_arch=compute_arch, registry=registry
+        )
+
+    monkeypatch.setattr(
+        "ninetoothed.compiler.driver.resolve_compile_target",
+        resolve,
+    )
+
+    return register
+
+
+def _row_candidates(compilation):
+    block = compilation.artifact.metadata["ssa_schedule"]["block_reductions"]
+    rows = block["parallel_block"]["rows"]
+
+    return block["parallel_block"], sorted(
+        dict(candidate.get("meta_parameters", {}))[rows]
+        for candidate in compilation.launch_plan.tuning_candidates
+    )
+
+
+@pytest.mark.parametrize(("width", "max_rows"), ((4, 512), (5, 256), (8, 256)))
+@pytest.mark.parametrize("platform", ("ascend-910b3", "ascend-910b4"))
+def test_ascend_budget_caps_row_blocks_instead_of_rejecting(platform, width, max_rows):
+    compilation = _compile(_rows, _row_sum, _tensors(width), platform=platform)
+    schedule, modes = _schedule(compilation)
+    block, candidates = _row_candidates(compilation)
+
+    assert modes == {"block"}
+    assert block["max_elements"] == 2048
+    assert block["max_rows"] == max_rows
+    assert candidates
+    assert all(rows * block["padded_width"] <= 2048 for rows in candidates)
+    assert compilation.kernel.metadata["meta_defaults"][block["rows"]] <= max_rows
+
+
+@pytest.mark.parametrize("platform", ("generic", "nvidia-a100", "metax-c550"))
+def test_other_profiles_keep_the_default_budget(platform):
+    compilation = _compile(_rows, _row_sum, _tensors(5), platform=platform)
+    block, _ = _row_candidates(compilation)
+
+    assert block["max_elements"] == MAX_PARALLEL_BLOCK_ELEMENTS == 8192
+    assert block["max_rows"] == 1024
+
+
+def test_budget_cuts_every_tuning_candidate(budget_profile):
+    platform = budget_profile(2048)
+    compilation = _compile(_rows, _row_max, _tensors(5), platform=platform)
+    block, candidates = _row_candidates(compilation)
+
+    assert block["max_rows"] == 256
+    assert candidates and max(candidates) == 256
+    assert all(rows * 8 <= 2048 for rows in candidates)
+
+
+def test_budget_below_the_smallest_block_keeps_the_row_schedule(budget_profile):
+    # A budget of 64 elements fits 8 rows of width 8, under the 32-row bound.
+    platform = budget_profile(64)
+    _, modes = _schedule(_compile(_rows, _row_sum, _tensors(5), platform=platform))
+
+    assert modes == {"vector"}
+
+
+@pytest.mark.parametrize("value", (0, -1, True, 2048.0))
+def test_invalid_budgets_are_rejected(budget_profile, value):
+    platform = budget_profile(value)
+
+    with pytest.raises(ValueError, match=PARALLEL_BLOCK_PROFILE_KEY):
+        _compile(_rows, _row_sum, _tensors(5), platform=platform)
+
+
+@pytest.mark.parametrize("device", get_available_devices())
+@pytest.mark.parametrize("width", (4, 5))
+def test_capped_row_blocks_match_torch(device, width, budget_profile):
+    platform = budget_profile(256)
+    kernel = ninetoothed.make(
+        _rows,
+        _row_max,
+        _tensors(width),
+        kernel_name="parallel_block_budget",
+        platform=platform,
+    )
+    x = -torch.rand((1000, width), device=device) - 1
+    out = torch.full((1000,), float("nan"), device=device)
+
+    kernel(x, out)
+
+    torch.testing.assert_close(out, x.amax(dim=1))
+
+
+@pytest.mark.parametrize("device", get_available_devices())
+@pytest.mark.parametrize("case", ("sum", "max"))
+@pytest.mark.parametrize("width", (33, 100))
+def test_capped_wide_rows_match_torch(device, case, width):
+    application, reference = APPLICATIONS[case]
+    kernel = _make(_rows, application, _tensors(width), max_num_configs=None)
+    x = _input(case, 517, width, torch.float32, device)
+    out = torch.full((517,), float("nan"), device=device)
+
+    kernel(x, out)
+
+    torch.testing.assert_close(out, reference(x), atol=1e-4, rtol=1e-5)

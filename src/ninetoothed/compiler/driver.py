@@ -389,6 +389,16 @@ def _compile_kernel(request: CompileRequest, *, module: FrontendModule) -> Compi
         bindings=module.bindings,
         layout_owned=module.named_layout is not None,
     )
+    row_block = dict(
+        artifact.metadata.get("ssa_schedule", {}).get("block_reductions", {})
+    ).get("parallel_block")
+
+    if row_block and scheduled_defaults.get(row_block["rows"], 0) > int(
+        row_block["max_rows"]
+    ):
+        # Untuned launches use the default; keep it within the row budget.
+        scheduled_defaults[row_block["rows"]] = int(row_block["max_rows"])
+
     launch_abi = _launch_abi(
         params,
         specs,
@@ -839,10 +849,18 @@ def _triton_tuning_candidates(
         default=3,
     )
     candidates = []
+    # A meta row block is budgeted for at most this many rows per program.
+    row_block = dict(schedule.get("block_reductions", {})).get("parallel_block")
+    row_limit = (
+        (str(row_block["rows"]), int(row_block["max_rows"])) if row_block else None
+    )
 
     for meta, num_warps, num_stages in itertools.product(
         _meta_parameter_configurations(arranged), warps, stages
     ):
+        if row_limit is not None and meta.get(row_limit[0], 0) > row_limit[1]:
+            continue
+
         meta_id = "_".join(
             f"{remove_prefixes(name)}-{value}" for name, value in meta.items()
         )

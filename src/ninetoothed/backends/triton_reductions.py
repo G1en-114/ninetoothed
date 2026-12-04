@@ -30,9 +30,11 @@ from ninetoothed.compiler.passes import LANGUAGE_SPECIFIC, Pass
 from ninetoothed.dtype import normalize_dtype
 from ninetoothed.naming import is_meta
 
-#: Element budget of one ``(BLOCK, padded width)`` block for meta row blocks;
-#: e.g. 1024 rows of a width padded to 8.
+#: Element budget of one `(BLOCK, padded width)` block for meta row blocks,
+#: e.g. 1024 rows of a width padded to 8.  A platform profile can lower it
+#: through its `triton_parallel_block_max_elements` metadata.
 MAX_PARALLEL_BLOCK_ELEMENTS = 8192
+PARALLEL_BLOCK_PROFILE_KEY = "triton_parallel_block_max_elements"
 
 _OPERATIONS = frozenset(
     {
@@ -208,7 +210,7 @@ def _rejection(
         elements = prod(shape)
 
         if rows is not None:
-            if elements > MAX_PARALLEL_BLOCK_ELEMENTS:
+            if elements > rows["max_elements"]:
                 return "parallel row block element budget exceeded"
 
             total_elements += elements
@@ -532,22 +534,52 @@ def parallel_block_rows(schedule, context):
         return None
 
     upper = domain.get("upper")
+    lower = domain.get("lower", 1)
 
     if (
         isinstance(upper, bool)
         or not isinstance(upper, int)
         or upper < 1
         or upper & (upper - 1)
+        or isinstance(lower, bool)
+        or not isinstance(lower, int)
         or width < 1
     ):
         return None
 
+    padded_width = 1 << (width - 1).bit_length()
+    max_elements = parallel_block_max_elements(context)
+    # Tuning candidates are cut to this row count rather than rejecting the
+    # schedule, so a smaller budget still gets row blocks.
+    fitting = max_elements // padded_width
+    max_rows = min(upper, 1 << (fitting.bit_length() - 1)) if fitting else 0
+
+    if max_rows < max(lower, 1):
+        return None
+
     return {
         "rows": parallel[0],
-        "max_rows": upper,
+        "max_rows": max_rows,
         "width": width,
-        "padded_width": 1 << (width - 1).bit_length(),
+        "padded_width": padded_width,
+        "max_elements": max_elements,
     }
+
+
+def parallel_block_max_elements(context):
+    """Return the platform's element budget for one meta row block."""
+    target = getattr(context, "resolved_target", None)
+    platform = getattr(target, "platform", None)
+    value = dict(getattr(platform, "metadata", None) or {}).get(
+        PARALLEL_BLOCK_PROFILE_KEY, MAX_PARALLEL_BLOCK_ELEMENTS
+    )
+
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError(
+            f"Platform `{PARALLEL_BLOCK_PROFILE_KEY}` must be a positive integer."
+        )
+
+    return value
 
 
 def _block_shape(shape, rows):
