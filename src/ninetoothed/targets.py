@@ -523,6 +523,7 @@ def create_default_platform_registry() -> PlatformRegistry:
                 "triton_group_size_m": 1,
                 "triton_grid_limit_exclude_linalg": True,
                 "triton_parallel_block_max_elements": 2048,
+                "triton_rewrite_2d_coordinates": False,
             },
         ),
         PlatformProfile(
@@ -546,6 +547,7 @@ def create_default_platform_registry() -> PlatformRegistry:
                 "triton_grid_limit_exclude_linalg": True,
                 "ascendc_max_blocks": 40,
                 "triton_parallel_block_max_elements": 2048,
+                "triton_rewrite_2d_coordinates": False,
             },
         ),
         PlatformProfile(
@@ -569,6 +571,7 @@ def create_default_platform_registry() -> PlatformRegistry:
                 "triton_grid_limit_exclude_linalg": True,
                 "ascendc_max_blocks": 40,
                 "triton_parallel_block_max_elements": 2048,
+                "triton_rewrite_2d_coordinates": False,
             },
         ),
         PlatformProfile(
@@ -642,6 +645,7 @@ def create_default_platform_registry() -> PlatformRegistry:
             backend_unsupported_capabilities={
                 Target.TRITON.value: frozenset({"reduction.min"})
             },
+            constraints={"compiler_options": {"triton": {"max_num_configs": 1}}},
         ),
         PlatformProfile(
             name="hygon-bw1000",

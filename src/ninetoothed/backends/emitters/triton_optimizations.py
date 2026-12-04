@@ -6,10 +6,21 @@ from dataclasses import dataclass, field
 from itertools import accumulate
 
 
-def optimize_body(body, *, index_names, positive_tiles, reserved_names):
+def optimize_body(
+    body,
+    *,
+    index_names,
+    positive_tiles,
+    reserved_names,
+    rewrite_2d_coordinates=True,
+):
     """Simplify integer indices, then reuse arithmetic and reads in basic blocks."""
     for _ in range(4):
-        simplifier = _IndexSimplifier(index_names, positive_tiles)
+        simplifier = _IndexSimplifier(
+            index_names,
+            positive_tiles,
+            rewrite_2d_coordinates=rewrite_2d_coordinates,
+        )
         simplifier.visit(ast.parse(body))
 
         if not simplifier.edits:
@@ -166,9 +177,10 @@ def _pure_axis_slice(node):
 
 
 class _IndexSimplifier(ast.NodeTransformer):
-    def __init__(self, index_names, positive_tiles):
+    def __init__(self, index_names, positive_tiles, *, rewrite_2d_coordinates=True):
         self.index_names = index_names
         self.positive_tiles = positive_tiles
+        self.rewrite_2d_coordinates = rewrite_2d_coordinates
         self.loop_indices = set()
         self.edits = []
 
@@ -222,6 +234,9 @@ class _IndexSimplifier(ast.NodeTransformer):
         return False
 
     def _tile_coordinate(self, node):
+        if not self.rewrite_2d_coordinates:
+            return None
+
         if not (
             _binary(node, (ast.FloorDiv, ast.Mod)) and self._positive_tile(node.right)
         ):
@@ -267,6 +282,9 @@ class _IndexSimplifier(ast.NodeTransformer):
 
     def _rewrite_coordinates(self, node):
         """Rewrite coordinates only when the enclosing expression keeps every axis."""
+        if not self.rewrite_2d_coordinates:
+            return node
+
         required = self._shape_atoms(node)
 
         class Rewriter(ast.NodeTransformer):

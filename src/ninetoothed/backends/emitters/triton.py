@@ -633,6 +633,9 @@ class TritonTarget(EmitterTarget):
                 *context.outputs,
                 *context.shape_params,
             ),
+            rewrite_2d_coordinates=target_metadata.get(
+                "triton_rewrite_2d_coordinates", True
+            ),
         )
         params = ",\n    ".join(
             (
