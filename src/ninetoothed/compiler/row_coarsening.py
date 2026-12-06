@@ -217,6 +217,7 @@ def _meta_width_specialization(request, compilation, extent, shapes):
         return None
 
     symbols = []
+    has_single_tile_row = False
 
     for tensor in compilation.kernel.tensors:
         attrs = tensor.attrs
@@ -238,8 +239,17 @@ def _meta_width_specialization(request, compilation, extent, shapes):
 
             if source[1] not in symbols:
                 symbols.append(source[1])
+        elif shape == ("1",) and attrs.get("source_ndim") == 1:
+            has_single_tile_row = True
+        elif (
+            shape == ("1", "1")
+            and attrs.get("source_ndim") == 2
+            and len(source) == 2
+            and source[1] == "1"
+        ):
+            has_single_tile_row = True
 
-    if not symbols:
+    if not symbols or not has_single_tile_row:
         return None
 
     return RowWidthSpecialization(

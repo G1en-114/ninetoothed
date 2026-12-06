@@ -260,10 +260,12 @@ class _IndexSimplifier(ast.NodeTransformer):
                 (product.left, product.right),
                 (product.right, product.left),
             ):
-                if (
-                    _same(tile, divisor)
-                    and self._index(factor)
-                    and (_integer(lane, 0) or self._lane_within_tile(lane, divisor))
+                if _same(tile, divisor) and (
+                    (_integer(lane, 0) and self._index(factor))
+                    or (
+                        self._nonnegative_index(factor)
+                        and self._lane_within_tile(lane, divisor)
+                    )
                 ):
                     return factor if isinstance(node.op, ast.FloorDiv) else lane
         return None
@@ -306,6 +308,35 @@ class _IndexSimplifier(ast.NodeTransformer):
         if self._shape_atoms(candidate) == required and not _same(candidate, node):
             return candidate
         return node
+
+    def _nonnegative_index(self, node):
+        if isinstance(node, ast.Name):
+            return node.id in self.index_names | self.loop_indices
+
+        if isinstance(node, ast.Constant):
+            return type(node.value) is int and node.value >= 0
+
+        if isinstance(node, ast.BinOp):
+            return isinstance(node.op, (ast.Add, ast.Mult, ast.FloorDiv, ast.Mod)) and (
+                self._nonnegative_index(node.left)
+                and self._nonnegative_index(node.right)
+            )
+
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.UAdd):
+            return self._nonnegative_index(node.operand)
+
+        if isinstance(node, ast.Subscript):
+            return self._nonnegative_index(node.value) and all(
+                isinstance(part, (ast.Constant, ast.Slice, ast.Tuple))
+                for part in ast.walk(node.slice)
+                if isinstance(part, ast.expr) or isinstance(part, ast.Slice)
+            )
+        return (
+            isinstance(node, ast.Call)
+            and _tl_intrinsic(node.func) in {"arange", "program_id", "cdiv"}
+            and not node.keywords
+            and all(self._nonnegative_index(arg) for arg in node.args)
+        )
 
     def _index(self, node):
         if isinstance(node, ast.Name):

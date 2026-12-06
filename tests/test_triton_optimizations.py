@@ -560,3 +560,49 @@ def test_optimized_pointwise_inplace_with_tail(application, reference, stride):
     expected[::stride] = reference(x)
     DEFAULT_COMPILER.materialize(_compile(application, 2, "generic"))(x, x)
     torch.testing.assert_close(storage, expected, rtol=0, atol=0)
+
+
+def test_tile_coordinate_rewrite_rejects_possibly_negative_factors():
+    negative_sub = (
+        "result = (((index - 1) * B + tl.arange(0, B)) // B) * 8"
+        " + (((index - 1) * B + tl.arange(0, B)) % B)"
+    )
+    negative_usub = (
+        "result = (((-index) * B + tl.arange(0, B)) // B) * 8"
+        " + (((-index) * B + tl.arange(0, B)) % B)"
+    )
+    nonnegative = (
+        "result = ((index * B + tl.arange(0, B)) // B) * 8"
+        " + ((index * B + tl.arange(0, B)) % B)"
+    )
+
+    assert "//" in _optimize(negative_sub)
+    assert "//" in _optimize(negative_usub)
+    assert (
+        ast.unparse(ast.parse(_optimize(nonnegative)))
+        == "result = index * 8 + tl.arange(0, B)"
+    )
+
+
+def test_rewrite_2d_coordinates_can_be_disabled():
+    body = (
+        "result = ((index * B + tl.arange(0, B)) // B) * 8"
+        " + ((index * B + tl.arange(0, B)) % B)"
+    )
+    disabled = optimize_body(
+        body,
+        index_names={"index", "B"},
+        positive_tiles={"B"},
+        reserved_names=(),
+        rewrite_2d_coordinates=False,
+    )
+    enabled = optimize_body(
+        body,
+        index_names={"index", "B"},
+        positive_tiles={"B"},
+        reserved_names=(),
+        rewrite_2d_coordinates=True,
+    )
+
+    assert "//" in disabled
+    assert ast.unparse(ast.parse(enabled)) == "result = index * 8 + tl.arange(0, B)"

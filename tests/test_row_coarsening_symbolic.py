@@ -436,13 +436,12 @@ def test_meta_widths_stay_within_the_meta_domain(width, max_width, expected):
     assert specialized_width([width], PARAMETERS, max_width) == expected
 
 
-def test_meta_widths_with_full_row_outputs_bind_every_row_tensor():
+def test_meta_widths_reject_full_row_outputs_without_single_tile_constraint():
     specialization = _compile(
         _meta_full_row_arrangement, _row_scale, (Tensor(2), Tensor(2))
     ).row_width_specialization
 
-    assert specialization is not None
-    assert {source for _, source, _ in specialization.bindings} == {"x", "out"}
+    assert specialization is None
 
 
 @functools.cache
@@ -522,8 +521,8 @@ def test_meta_width_variants_are_kept_per_width(device):
 
 
 @pytest.mark.parametrize("device", get_available_devices())
-@pytest.mark.parametrize("width", (32, 48))
-def test_meta_width_full_row_outputs_match_torch(device, width):
+@pytest.mark.parametrize("width", (16, 32))
+def test_meta_width_full_row_outputs_stay_unspecialized(device, width):
     kernel = ninetoothed.make(
         _meta_full_row_arrangement,
         _row_scale,
@@ -535,4 +534,5 @@ def test_meta_width_full_row_outputs_match_torch(device, width):
 
     kernel(x, out)
 
+    assert _variants(kernel) is None
     torch.testing.assert_close(out, x / x.amax(dim=1, keepdim=True))

@@ -833,3 +833,16 @@ def test_dot_operand_coercion_is_driven_by_profile_metadata(compiler_registry):
 
     with pytest.raises(ValueError, match="requires num_stages=1"):
         compile_for(coerced_profile, num_stages=2)
+
+
+def test_ascend_and_moore_threads_profile_constraints():
+    registry = default_platform_registry()
+
+    for name in ("ascend-910b2c", "ascend-910b3", "ascend-910b4"):
+        profile = registry.get(name)
+        assert profile is not None
+        assert profile.metadata.get("triton_rewrite_2d_coordinates") is False
+
+    mtt = registry.get("moore-threads-mtt-s5000")
+    assert mtt is not None
+    assert mtt.constraints == {"compiler_options": {"triton": {"max_num_configs": 1}}}
