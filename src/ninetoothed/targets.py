@@ -531,6 +531,7 @@ def create_default_platform_registry() -> PlatformRegistry:
                 "triton_row_coarsening": {"enabled": False},
                 "triton_rewrite_linalg_coordinates": True,
                 "triton_dot_accumulator": True,
+                "triton_simplify_cse_temporaries": True,
             },
         ),
         PlatformProfile(
@@ -562,6 +563,7 @@ def create_default_platform_registry() -> PlatformRegistry:
                 "triton_row_coarsening": {"enabled": False},
                 "triton_rewrite_linalg_coordinates": True,
                 "triton_dot_accumulator": True,
+                "triton_simplify_cse_temporaries": True,
             },
         ),
         PlatformProfile(
@@ -593,6 +595,7 @@ def create_default_platform_registry() -> PlatformRegistry:
                 "triton_row_coarsening": {"enabled": False},
                 "triton_rewrite_linalg_coordinates": True,
                 "triton_dot_accumulator": True,
+                "triton_simplify_cse_temporaries": True,
             },
         ),
         PlatformProfile(

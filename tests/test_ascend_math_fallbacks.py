@@ -98,6 +98,13 @@ def test_canonical_cdiv_preserves_zero_and_positive_extents():
     for extent in range(0, 129):
         assert (extent - 31 - 1 + 32 - 1) // 32 + 1 == (extent + 31) // 32
 
+    symbolic = "v3 = ((n) - 1) // BK + 1"
+    assert (
+        _canonicalize_ceil_divisions(symbolic, positive_tiles={"BK"})
+        == "v3 = tl.cdiv(n, BK)"
+    )
+    assert _canonicalize_ceil_divisions(symbolic) == symbolic
+
 
 def test_ascend_profile_keeps_unit_row_reduction_schedule():
     arrangement, application, tensors = _cases(16)["row_sum"]
@@ -209,8 +216,12 @@ def test_fmod_fallback_signs_and_near_multiples_on_cuda():
     dividend = torch.nextafter(17 * divisor, torch.full_like(divisor, -math.inf))
     dividend[::2] = -dividend[::2]
     divisor[::3] = -divisor[::3]
-    dividend = torch.cat((dividend, torch.tensor([0.0, 1.0, math.inf], device="cuda")))
-    divisor = torch.cat((divisor, torch.tensor([-2.0, math.inf, 2.0], device="cuda")))
+    dividend = torch.cat(
+        (dividend, torch.tensor([0.0, 1.0, math.inf, math.inf], device="cuda"))
+    )
+    divisor = torch.cat(
+        (divisor, torch.tensor([-2.0, math.inf, 2.0, math.inf], device="cuda"))
+    )
     output = torch.empty_like(dividend)
     _launch(launch, dividend, divisor, output)
     torch.testing.assert_close(

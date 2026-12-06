@@ -13,6 +13,7 @@ def optimize_body(
     positive_tiles,
     reserved_names,
     rewrite_2d_coordinates=True,
+    simplify_cse_temporaries=False,
 ):
     """Simplify integer indices, then reuse arithmetic and reads in basic blocks."""
     for _ in range(4):
@@ -40,7 +41,7 @@ def optimize_body(
         if isinstance(target, ast.Name) and target.id.startswith("_nt_div_")
     }
 
-    if temporaries:
+    if temporaries and simplify_cse_temporaries:
         for _ in range(4):
             simplifier = _IndexSimplifier(
                 set(index_names) | temporaries,
@@ -89,6 +90,42 @@ def fuse_dot_accumulators(body: str) -> str:
     tree = ast.parse(body)
     edits = []
 
+    def fp32_dtype(node):
+        if isinstance(node, ast.Attribute) and node.attr == "float32":
+            return isinstance(node.value, ast.Name) and node.value.id == "tl"
+
+        return (
+            isinstance(node, ast.Attribute)
+            and node.attr == "dtype"
+            and isinstance(node.value, ast.Call)
+            and isinstance(node.value.func, ast.Name)
+            and node.value.func.id == "_nt_cast_like"
+            and len(node.value.args) == 2
+            and fp32_value(node.value.args[1])
+        )
+
+    def fp32_value(node):
+        if not isinstance(node, ast.Call):
+            return False
+
+        intrinsic = _tl_intrinsic(node.func)
+
+        if intrinsic == "broadcast_to" and node.args:
+            return fp32_value(node.args[0])
+
+        if intrinsic == "cast" and len(node.args) == 2:
+            return fp32_dtype(node.args[1])
+
+        if intrinsic == "full" and len(node.args) == 3:
+            return fp32_dtype(node.args[2])
+
+        return (
+            isinstance(node.func, ast.Attribute)
+            and node.func.attr == "to"
+            and len(node.args) == 1
+            and fp32_dtype(node.args[0])
+        )
+
     def visit(statements):
         initialized = {}
 
@@ -97,9 +134,7 @@ def fuse_dot_accumulators(body: str) -> str:
                 target = statement.targets[0]
 
                 if isinstance(target, ast.Name):
-                    initialized[target.id] = "tl.float32" in ast.unparse(
-                        statement.value
-                    )
+                    initialized[target.id] = fp32_value(statement.value)
 
             if not isinstance(statement, ast.For):
                 continue

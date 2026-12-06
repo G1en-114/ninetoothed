@@ -44,6 +44,11 @@ for k in range(4):
     ) == body.replace(
         "    acc = next_value", "    extra = product\n    acc = next_value"
     )
+    mixed = body.replace(
+        "tl.full((64, 64), 0.0, tl.float32)",
+        "tl.where(condition, tl.full((64, 64), 0.0, tl.float32), tl.full((64, 64), 0.0, tl.float16))",
+    )
+    assert fuse_dot_accumulators(mixed) == mixed
 
 
 @pytest.mark.parametrize(

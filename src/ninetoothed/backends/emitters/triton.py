@@ -84,9 +84,15 @@ _CEIL_DIVISION = re.compile(
     r"\((?P<extent>[A-Za-z_]\w*) - (?P<prior>\d+) - 1 \+ "
     r"(?P<tile>\d+) - 1\) // (?P<divisor>\d+) \+ 1"
 )
+_SYMBOLIC_CEIL_DIVISION = re.compile(
+    r"\(\(?(?P<extent>[A-Za-z_]\w*)\)? - 1\) // "
+    r"(?P<divisor>[A-Za-z_]\w*) \+ 1"
+)
 
 
-def _canonicalize_ceil_divisions(source: str, *, host: bool = False) -> str:
+def _canonicalize_ceil_divisions(
+    source: str, *, host: bool = False, positive_tiles=frozenset()
+) -> str:
     """Use cdiv for the frontend's positive tile count formula."""
 
     def replace(match: re.Match[str]) -> str:
@@ -98,7 +104,22 @@ def _canonicalize_ceil_divisions(source: str, *, host: bool = False) -> str:
             return f"{namespace}.cdiv({match['extent']}, {tile})"
         return match[0]
 
-    return _CEIL_DIVISION.sub(replace, source)
+    source = _CEIL_DIVISION.sub(replace, source)
+
+    def replace_symbolic(match: re.Match[str]) -> str:
+        if match["divisor"] not in positive_tiles:
+            return match[0]
+
+        namespace = "triton" if host else "tl"
+
+        return f"{namespace}.cdiv({match['extent']}, {match['divisor']})"
+
+    return "".join(
+        _SYMBOLIC_CEIL_DIVISION.sub(replace_symbolic, line)
+        if re.match(r"^\s*(?:v\d+|_nt_div_\d+)\s*=", line)
+        else line
+        for line in source.splitlines(keepends=True)
+    )
 
 
 def _grid_stride_body(body: str, program_id: str) -> str:
@@ -689,9 +710,15 @@ class TritonTarget(EmitterTarget):
                 *context.shape_params,
             ),
             rewrite_2d_coordinates=(
-                target_metadata.get("triton_rewrite_linalg_coordinates", False)
+                target_metadata.get(
+                    "triton_rewrite_linalg_coordinates",
+                    target_metadata.get("triton_rewrite_2d_coordinates", True),
+                )
                 if schedule.get("granularity") == "blocked-linalg"
                 else target_metadata.get("triton_rewrite_2d_coordinates", True)
+            ),
+            simplify_cse_temporaries=target_metadata.get(
+                "triton_simplify_cse_temporaries", False
             ),
         )
 
@@ -922,9 +949,13 @@ def launch_{kernel.kernel_name}({launch_params}):
                 f"def launch_{kernel.kernel_name}", 1
             )
 
-            return _canonicalize_ceil_divisions(kernel_source) + (
+            return _canonicalize_ceil_divisions(
+                kernel_source, positive_tiles=positive_tiles
+            ) + (
                 f"def launch_{kernel.kernel_name}"
-                + _canonicalize_ceil_divisions(launch_source, host=True)
+                + _canonicalize_ceil_divisions(
+                    launch_source, host=True, positive_tiles=positive_tiles
+                )
             )
         return source
 
@@ -937,7 +968,8 @@ def _nt_fmod(x, y):
     remainder = tl.fma(-truncated, y.to(tl.float32), x.to(tl.float32))
     correction = tl.where(x < 0, -tl.abs(y.to(tl.float32)), tl.abs(y.to(tl.float32)))
     remainder = tl.where((remainder != 0.0) & ((remainder < 0.0) != (x < 0)), remainder + correction, remainder)
-    return tl.where((x == 0) | (tl.abs(y) == float('inf')), x, remainder).to(x.dtype)
+    finite_x = tl.abs(x) != float('inf')
+    return tl.where((x == 0) | ((tl.abs(y) == float('inf')) & finite_x), x, remainder).to(x.dtype)
 """
 
 _NT_NEARBYINT = """
