@@ -155,6 +155,20 @@ def _tile_four(x, out):
     return x.tile((4,)), out.tile((4,))
 
 
+def _read_input_pointer(x, out):
+    out = x + ntl.load(x.source.data_ptr())  # noqa: F841
+
+
+def test_input_pointer_load_uses_disjoint_runtime_guard():
+    artifact = _lower(
+        _tile_four, _read_input_pointer, shapes=((8,), (8,)), max_blocks=8
+    )
+    execution = artifact.metadata["ascendc_execution"]
+    assert execution["parallel_rejection"] is None
+    assert "(uintptr_t)x" in execution["parallel_guard"]
+    assert "(uintptr_t)out" in execution["parallel_guard"]
+
+
 def _reorder_outer_tiles(x, out):
     return tuple(tensor.tile((2, 4)).permute((1, 0)).flatten() for tensor in (x, out))
 

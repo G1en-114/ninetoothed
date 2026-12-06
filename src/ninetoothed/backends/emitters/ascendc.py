@@ -494,8 +494,28 @@ def _parallel_legality(context, body, tiled, selected):
 
                     output_views.update(value.name for value in op.results)
 
-    if any(op.opcode == "mem.load" for op in context.operations.values()):
-        return "false", "no-runtime-guard"
+    inputs = set(context.variables) - outputs
+
+    def reads_input(value):
+        if value in inputs:
+            info = context.tensors.get(value)
+
+            return info is not None and info.ndim > 0
+
+        producer = context.operations.get(value)
+
+        return (
+            producer is not None
+            and producer.opcode in {"mem.data_ptr", "tensor.view"}
+            and len(producer.operands) == 1
+            and reads_input(producer.operands[0])
+        )
+
+    if any(
+        op.opcode == "mem.load" and (not op.operands or not reads_input(op.operands[0]))
+        for op in context.operations.values()
+    ):
+        return "false", "input-load-source-unknown"
 
     guard = (
         selected[1]
