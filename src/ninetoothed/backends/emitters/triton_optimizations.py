@@ -1226,3 +1226,492 @@ def _collect_loads(statements, groups):
             for key, group in available.items()
             if group.dependencies.isdisjoint(writes)
         }
+
+
+def canonicalize_masks_and_broadcast_loads(
+    body: str,
+    *,
+    nonnegative_names,
+    positive_tiles,
+    outer_grid_bounds=(),
+) -> str:
+    """Drop proven-redundant mask clauses and hoist 1-D broadcast loads."""
+    tree = ast.parse(body)
+    nonneg_base = frozenset(nonnegative_names) | frozenset(positive_tiles)
+    pos_tiles = frozenset(positive_tiles)
+    outer_bounds = tuple(
+        ast.parse(expr, mode="eval").body for expr in outer_grid_bounds
+    )
+
+    def _broadcast_axes(node):
+        axes = set()
+
+        for part in ast.walk(node):
+            if (
+                isinstance(part, ast.Subscript)
+                and isinstance(part.slice, ast.Tuple)
+                and len(part.slice.elts) == 2
+            ):
+                first, second = part.slice.elts
+
+                if (
+                    isinstance(first, ast.Slice)
+                    and isinstance(second, ast.Constant)
+                    and second.value is None
+                ):
+                    axes.add(0)
+                elif (
+                    isinstance(second, ast.Slice)
+                    and isinstance(first, ast.Constant)
+                    and first.value is None
+                ):
+                    axes.add(1)
+        return frozenset(axes)
+
+    def _is_positive_tile(node):
+        if isinstance(node, ast.Name):
+            return node.id in pos_tiles
+        return (
+            isinstance(node, ast.Constant)
+            and type(node.value) is int
+            and 0 < node.value < 2**31
+        )
+
+    def _cdiv_pair(node, cdiv_defs):
+        if isinstance(node, ast.Name) and node.id in cdiv_defs:
+            return cdiv_defs[node.id]
+
+        if (
+            isinstance(node, ast.Call)
+            and _tl_intrinsic(node.func) == "cdiv"
+            and len(node.args) == 2
+            and _is_positive_tile(node.args[1])
+        ):
+            return node.args[0], node.args[1]
+
+        if (
+            _binary(node, ast.Add)
+            and _integer(node.right, 1)
+            and _binary(node.left, ast.FloorDiv)
+            and _is_positive_tile(node.left.right)
+        ):
+            tile = node.left.right
+            numerator = node.left.left
+
+            if _binary(numerator, ast.Sub) and _integer(numerator.right, 1):
+                inner = numerator.left
+
+                if (
+                    _binary(inner, ast.Add)
+                    and _same(inner.right, tile)
+                    and _binary(inner.left, ast.Sub)
+                    and _integer(inner.left.right, 1)
+                    and _binary(inner.left.left, ast.Sub)
+                    and _binary(inner.left.left.right, ast.Sub)
+                    and _same(inner.left.left.right.left, tile)
+                    and _integer(inner.left.left.right.right, 1)
+                ):
+                    return inner.left.left.left, tile
+                return inner, tile
+        return None
+
+    def _is_nonneg(node, extra_nonneg, cdiv_defs=None):
+        if (pair := _cdiv_pair(node, cdiv_defs or {})) is not None:
+            return _is_nonneg(pair[0], extra_nonneg, cdiv_defs)
+
+        if isinstance(node, ast.Constant):
+            return type(node.value) is int and node.value >= 0
+
+        if isinstance(node, ast.Name):
+            return node.id in nonneg_base or node.id in extra_nonneg
+
+        if isinstance(node, ast.BinOp):
+            return (
+                isinstance(node.op, (ast.Add, ast.Mult, ast.FloorDiv, ast.Mod))
+                and _is_nonneg(node.left, extra_nonneg, cdiv_defs)
+                and _is_nonneg(node.right, extra_nonneg, cdiv_defs)
+            )
+
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.UAdd):
+            return _is_nonneg(node.operand, extra_nonneg, cdiv_defs)
+
+        if isinstance(node, ast.Subscript):
+            return _is_nonneg(node.value, extra_nonneg, cdiv_defs) and all(
+                isinstance(part, (ast.Constant, ast.Slice, ast.Tuple))
+                for part in ast.walk(node.slice)
+                if isinstance(part, ast.expr) or isinstance(part, ast.Slice)
+            )
+        return (
+            isinstance(node, ast.Call)
+            and _tl_intrinsic(node.func) in {"arange", "program_id", "cdiv"}
+            and not node.keywords
+            and all(_is_nonneg(arg, extra_nonneg, cdiv_defs) for arg in node.args)
+        )
+
+    def _is_pos_divisor(node, cdiv_defs):
+        if _is_positive_tile(node):
+            return True
+        return _cdiv_pair(node, cdiv_defs) is not None
+
+    def _flatten_and(node):
+        if _binary(node, ast.BitAnd):
+            return _flatten_and(node.left) + _flatten_and(node.right)
+        return [node]
+
+    def _rebuild_and(items):
+        if not items:
+            return ast.Constant(value=True)
+
+        result = items[0]
+
+        for item in items[1:]:
+            result = ast.BinOp(left=result, op=ast.BitAnd(), right=item)
+        return result
+
+    def _lane_within(lane, divisor):
+        stop = _arange_stop(lane, pos_tiles)
+
+        return stop is not None and (
+            (
+                isinstance(stop, ast.Constant)
+                and isinstance(divisor, ast.Constant)
+                and stop.value <= divisor.value
+            )
+            or (isinstance(stop, ast.Name) and _same(stop, divisor))
+        )
+
+    def _simplify_broadcast_mod(node, extra_nonneg, cdiv_defs):
+        class ModRewriter(ast.NodeTransformer):
+            def visit_BinOp(self, part):
+                self.generic_visit(part)
+
+                if not (
+                    _binary(part, ast.Mod)
+                    and _is_positive_tile(part.right)
+                    and _binary(part.left, ast.Add)
+                ):
+                    return part
+
+                divisor = part.right
+
+                for product, lane in (
+                    (part.left.left, part.left.right),
+                    (part.left.right, part.left.left),
+                ):
+                    if not _binary(product, ast.Mult):
+                        continue
+
+                    for factor, tile in (
+                        (product.left, product.right),
+                        (product.right, product.left),
+                    ):
+                        if (
+                            _same(tile, divisor)
+                            and _is_nonneg(factor, extra_nonneg, cdiv_defs)
+                            and _lane_within(lane, divisor)
+                        ):
+                            return lane
+                return part
+
+        return ModRewriter().visit(node)
+
+    def _extract_tiled_bound(clause, extra_nonneg, cdiv_defs):
+        """Match ``factor * tile + lane < size`` with nonnegative factor and lane."""
+        if not (
+            isinstance(clause, ast.Compare)
+            and len(clause.ops) == 1
+            and isinstance(clause.ops[0], ast.Lt)
+            and _binary(clause.left, ast.Add)
+        ):
+            return None
+
+        for product, lane in (
+            (clause.left.left, clause.left.right),
+            (clause.left.right, clause.left.left),
+        ):
+            if not _binary(product, ast.Mult):
+                continue
+
+            for factor, tile in (
+                (product.left, product.right),
+                (product.right, product.left),
+            ):
+                if (
+                    _is_positive_tile(tile)
+                    and _is_nonneg(factor, extra_nonneg, cdiv_defs)
+                    and _lane_within(lane, tile)
+                ):
+                    return factor, tile, clause.comparators[0]
+        return None
+
+    def _is_zero_lt_one(clause):
+        return (
+            isinstance(clause, ast.Compare)
+            and len(clause.ops) == 1
+            and isinstance(clause.ops[0], ast.Lt)
+            and _integer(clause.comparators[0], 1)
+            and _binary(clause.left, ast.Mult)
+            and (_integer(clause.left.left, 0) or _integer(clause.left.right, 0))
+        )
+
+    def _is_mod_lt_divisor(clause, extra_nonneg, cdiv_defs):
+        return (
+            isinstance(clause, ast.Compare)
+            and len(clause.ops) == 1
+            and isinstance(clause.ops[0], ast.Lt)
+            and _binary(clause.left, ast.Mod)
+            and _is_nonneg(clause.left.left, extra_nonneg, cdiv_defs)
+            and _is_pos_divisor(clause.left.right, cdiv_defs)
+            and _same(clause.left.right, clause.comparators[0])
+        )
+
+    def _is_positive_cdiv_guard(clause, extra_nonneg, cdiv_defs, sub1_defs, pos_sizes):
+        """Match ``0 < ((x - x + x) // d + 1)`` where ``x >= 0`` for any positive size."""
+        if not (
+            isinstance(clause, ast.Compare)
+            and len(clause.ops) == 1
+            and isinstance(clause.ops[0], ast.Lt)
+            and _integer(clause.left, 0)
+            and _binary(clause.comparators[0], ast.Add)
+            and _integer(clause.comparators[0].right, 1)
+            and _binary(clause.comparators[0].left, ast.FloorDiv)
+        ):
+            return False
+
+        numerator = clause.comparators[0].left.left
+        divisor = clause.comparators[0].left.right
+
+        if not _is_pos_divisor(divisor, cdiv_defs):
+            return False
+
+        if (
+            _binary(numerator, ast.Add)
+            and _binary(numerator.left, ast.Sub)
+            and _same(numerator.left.left, numerator.left.right)
+            and _same(numerator.left.left, numerator.right)
+        ):
+            numerator = numerator.right
+
+        if _is_nonneg(numerator, extra_nonneg, cdiv_defs):
+            return True
+
+        if isinstance(numerator, ast.Name) and numerator.id in sub1_defs:
+            size = sub1_defs[numerator.id]
+
+            return any(_same(size, candidate) for candidate in pos_sizes)
+        return False
+
+    def _is_outer_grid_bound(clause, cdiv_defs):
+        """Match ``tl.program_id(0) // inner < outer`` when grid is ``outer * inner``."""
+        if len(outer_bounds) != 2:
+            return False
+
+        if not (
+            isinstance(clause, ast.Compare)
+            and len(clause.ops) == 1
+            and isinstance(clause.ops[0], ast.Lt)
+            and _binary(clause.left, ast.FloorDiv)
+            and isinstance(clause.left.left, ast.Call)
+            and _tl_intrinsic(clause.left.left.func) == "program_id"
+            and _is_pos_divisor(clause.left.right, cdiv_defs)
+        ):
+            return False
+
+        outer_pair = _cdiv_pair(outer_bounds[0], cdiv_defs)
+        upper_pair = _cdiv_pair(clause.comparators[0], cdiv_defs)
+
+        if outer_pair is not None and upper_pair is not None:
+            return _same(outer_pair[0], upper_pair[0]) and _same(
+                outer_pair[1], upper_pair[1]
+            )
+        return _same(outer_bounds[0], clause.comparators[0])
+
+    def _transform_call(node, extra_nonneg, cdiv_defs, sub1_defs):
+        intrinsic = _tl_intrinsic(node.func)
+
+        if intrinsic not in {"load", "store"}:
+            return node
+
+        mask_kw = next((kw for kw in node.keywords if kw.arg == "mask"), None)
+
+        if mask_kw is None:
+            return node
+
+        if intrinsic == "load" and node.args:
+            node.args[0] = _simplify_broadcast_mod(
+                node.args[0], extra_nonneg, cdiv_defs
+            )
+
+        clauses = _flatten_and(mask_kw.value)
+        original_axes = _broadcast_axes(mask_kw.value)
+        tiled_bounds = [
+            bound
+            for clause in clauses
+            if (bound := _extract_tiled_bound(clause, extra_nonneg, cdiv_defs))
+            is not None
+        ]
+        pos_sizes = [size for _, _, size in tiled_bounds]
+
+        reduced = []
+
+        for clause in clauses:
+            if (
+                isinstance(clause, ast.Compare)
+                and len(clause.ops) == 1
+                and isinstance(clause.ops[0], ast.GtE)
+                and _integer(clause.comparators[0], 0)
+                and _is_nonneg(clause.left, extra_nonneg, cdiv_defs)
+            ):
+                continue
+
+            if _is_zero_lt_one(clause):
+                continue
+
+            if _is_mod_lt_divisor(clause, extra_nonneg, cdiv_defs):
+                continue
+
+            if _is_positive_cdiv_guard(
+                clause, extra_nonneg, cdiv_defs, sub1_defs, pos_sizes
+            ):
+                continue
+
+            if _is_outer_grid_bound(clause, cdiv_defs):
+                continue
+
+            if (
+                isinstance(clause, ast.Compare)
+                and len(clause.ops) == 1
+                and isinstance(clause.ops[0], ast.Lt)
+                and (pair := _cdiv_pair(clause.comparators[0], cdiv_defs)) is not None
+                and any(
+                    _same(clause.left, factor)
+                    and _same(pair[1], tile)
+                    and _same(pair[0], size)
+                    for factor, tile, size in tiled_bounds
+                )
+            ):
+                continue
+
+            reduced.append(clause)
+
+        if intrinsic == "store":
+            if reduced and _broadcast_axes(_rebuild_and(reduced)) == original_axes:
+                mask_kw.value = _rebuild_and(reduced)
+            return node
+
+        ptr_axes = _broadcast_axes(node.args[0]) if node.args else frozenset()
+        other_kw = next((kw for kw in node.keywords if kw.arg == "other"), None)
+
+        if not ptr_axes or other_kw is None:
+            if reduced and _broadcast_axes(_rebuild_and(reduced)) == original_axes:
+                mask_kw.value = _rebuild_and(reduced)
+            return node
+
+        keep = []
+        hoist = []
+
+        for clause in reduced:
+            clause_axes = _broadcast_axes(clause)
+
+            if clause_axes and not clause_axes.issubset(ptr_axes):
+                hoist.append(clause)
+            else:
+                keep.append(clause)
+
+        if not keep or _broadcast_axes(_rebuild_and(keep + hoist)) != original_axes:
+            if reduced and _broadcast_axes(_rebuild_and(reduced)) == original_axes:
+                mask_kw.value = _rebuild_and(reduced)
+            return node
+
+        mask_kw.value = _rebuild_and(keep)
+
+        if not hoist:
+            return node
+
+        return ast.Call(
+            func=ast.Attribute(
+                value=ast.Name(id="tl", ctx=ast.Load()),
+                attr="where",
+                ctx=ast.Load(),
+            ),
+            args=[_rebuild_and(hoist), node, other_kw.value],
+            keywords=[],
+        )
+
+    def _visit_block(statements, extra_nonneg, cdiv_defs, sub1_defs):
+        local_nonneg = set(extra_nonneg)
+        local_cdiv = dict(cdiv_defs)
+        local_sub1 = dict(sub1_defs)
+
+        for statement in statements:
+            if isinstance(statement, ast.For):
+                loop_nonneg = set(local_nonneg)
+
+                if (
+                    isinstance(statement.target, ast.Name)
+                    and isinstance(statement.iter, ast.Call)
+                    and (
+                        (
+                            isinstance(statement.iter.func, ast.Name)
+                            and statement.iter.func.id == "range"
+                        )
+                        or _tl_intrinsic(statement.iter.func) == "range"
+                    )
+                    and statement.iter.args
+                    and (
+                        len(statement.iter.args) == 1
+                        or _is_nonneg(statement.iter.args[0], local_nonneg)
+                    )
+                ):
+                    loop_nonneg.add(statement.target.id)
+
+                _visit_block(statement.body, loop_nonneg, local_cdiv, local_sub1)
+                _visit_block(statement.orelse, local_nonneg, local_cdiv, local_sub1)
+                continue
+
+            if isinstance(statement, (ast.If, ast.While)):
+                _visit_block(statement.body, local_nonneg, local_cdiv, local_sub1)
+                _visit_block(statement.orelse, local_nonneg, local_cdiv, local_sub1)
+                continue
+
+            class CallRewriter(ast.NodeTransformer):
+                def visit_Call(self, call):
+                    self.generic_visit(call)
+
+                    return _transform_call(call, local_nonneg, local_cdiv, local_sub1)
+
+            CallRewriter().visit(statement)
+
+            if (
+                isinstance(statement, ast.Assign)
+                and len(statement.targets) == 1
+                and isinstance(statement.targets[0], ast.Name)
+            ):
+                target_id = statement.targets[0].id
+                pair = _cdiv_pair(statement.value, local_cdiv)
+
+                if pair is not None:
+                    local_cdiv[target_id] = pair
+                    local_nonneg.add(target_id)
+                    local_sub1.pop(target_id, None)
+                elif (
+                    _binary(statement.value, ast.FloorDiv)
+                    and _is_positive_tile(statement.value.right)
+                    and _binary(statement.value.left, ast.Sub)
+                    and _integer(statement.value.left.right, 1)
+                ):
+                    local_sub1[target_id] = statement.value.left.left
+                    local_cdiv.pop(target_id, None)
+                    local_nonneg.discard(target_id)
+                elif _is_nonneg(statement.value, local_nonneg, local_cdiv):
+                    local_nonneg.add(target_id)
+                    local_sub1.pop(target_id, None)
+                else:
+                    local_cdiv.pop(target_id, None)
+                    local_nonneg.discard(target_id)
+                    local_sub1.pop(target_id, None)
+
+    _visit_block(tree.body, set(), {}, {})
+    ast.fix_missing_locations(tree)
+
+    return ast.unparse(tree)

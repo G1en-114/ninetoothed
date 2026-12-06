@@ -13,6 +13,7 @@ from ninetoothed.backends.emitters import ssa as common
 from ninetoothed.backends.emitters.base import EmitterTarget, ModuleRenderContext
 from ninetoothed.backends.emitters.expressions import replace_symbols
 from ninetoothed.backends.emitters.triton_optimizations import (
+    canonicalize_masks_and_broadcast_loads,
     fuse_dot_accumulators,
     optimize_body,
 )
@@ -725,6 +726,37 @@ class TritonTarget(EmitterTarget):
         if target_metadata.get("triton_dot_accumulator", False):
             body = fuse_dot_accumulators(body)
 
+        if target_metadata.get("triton_canonical_masks", False):
+            nonnegative_names = (
+                {
+                    name
+                    for name in set(context.shape_params) - scalar_args
+                    if "_stride_" not in name
+                }
+                | {self.index_name, "offsets", "BLOCK"}
+                | positive_tiles
+            )
+            outer_grid_bounds = (
+                tuple(
+                    replace_symbols(
+                        str(axis),
+                        {
+                            f"_ninetoothed_{name.lower()}": name
+                            for name, _ in private_meta
+                        },
+                    )
+                    for axis in context.outer_axes
+                )
+                if len(context.outer_axes) == 2 and context.block_program
+                else ()
+            )
+            body = canonicalize_masks_and_broadcast_loads(
+                body,
+                nonnegative_names=nonnegative_names,
+                positive_tiles={"BLOCK", *positive_tiles},
+                outer_grid_bounds=outer_grid_bounds,
+            )
+
         params = ",\n    ".join(
             (
                 *context.variables,
@@ -922,6 +954,7 @@ from triton.language.extra import libdevice
 {_EXP_INPUT if "_nt_exp_input(" in body else ""}
 {_VECTOR_ELEMENT if "_nt_vector_element(" in body else ""}
 {_NT_FMOD if "_nt_fmod(" in body else ""}
+{_NT_COPYSIGN if "_nt_copysign(" in body else ""}
 {_NT_NEARBYINT if "_nt_nearbyint(" in body else ""}
 {_NT_ERF if "_nt_erf(" in body else ""}
 
@@ -970,6 +1003,14 @@ def _nt_fmod(x, y):
     remainder = tl.where((remainder != 0.0) & ((remainder < 0.0) != (x < 0)), remainder + correction, remainder)
     finite_x = tl.abs(x) != float('inf')
     return tl.where((x == 0) | ((tl.abs(y) == float('inf')) & finite_x), x, remainder).to(x.dtype)
+"""
+
+_NT_COPYSIGN = """
+@triton.jit
+def _nt_copysign(x, y):
+    magnitude = tl.where(x == 0, 0.0, tl.where(x < 0, -x, x))
+    negative = (y < 0.0) | ((y == 0.0) & ((1.0 / y) < 0.0))
+    return tl.where(negative, -magnitude, magnitude)
 """
 
 _NT_NEARBYINT = """

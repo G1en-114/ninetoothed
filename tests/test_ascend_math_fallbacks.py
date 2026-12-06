@@ -38,6 +38,14 @@ def _fmod(x, y, out):
     out = ntl.libdevice.fmod(x, y)  # noqa: F841
 
 
+def _copysign_scalar_zero(y, out):
+    out = ntl.libdevice.copysign(0.0, y)  # noqa: F841
+
+
+def _copysign_tensors(x, y, out):
+    out = ntl.libdevice.copysign(x, y)  # noqa: F841
+
+
 def _xor(x, out):
     out = (x != 0.0) != True  # noqa: E712, F841
 
@@ -237,3 +245,109 @@ def test_boolean_literal_comparison_on_cuda():
     output = torch.empty(values.numel(), dtype=torch.bool, device="cuda")
     _launch(launch, values, output)
     torch.testing.assert_close(output, ~(values != 0.0))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+def test_copysign_fallback_handles_scalars_and_signed_zero_on_cuda():
+    source, launch = _compile(_copysign_scalar_zero, 2)
+    assert "def _nt_copysign(" in source
+    assert "libdevice.copysign" not in source
+    signs = torch.tensor([-2.0, -0.0, 0.0, 3.0] * 8, device="cuda")
+    output = torch.empty_like(signs)
+    _launch(launch, signs, output)
+    expected = torch.copysign(torch.zeros_like(signs), signs)
+    assert torch.equal(output, expected)
+    assert torch.equal(torch.signbit(output), torch.signbit(expected))
+
+    _, launch_two = _compile(_copysign_tensors, 3)
+    magnitudes = torch.tensor([-1.5, 2.5, -0.0, 4.0] * 8, device="cuda")
+    out_two = torch.empty_like(magnitudes)
+    _launch(launch_two, magnitudes, signs, out_two)
+    expected_two = torch.copysign(magnitudes, signs)
+    assert torch.equal(out_two, expected_two)
+    assert torch.equal(torch.signbit(out_two), torch.signbit(expected_two))
+
+
+def test_ascend_gemm_canonical_masks_drop_nonnegative_guards():
+    compilation = DEFAULT_COMPILER.compile(
+        CompileRequest(
+            arrangement=matmul_arrangement,
+            application=matmul_application,
+            tensors=(Tensor(2), Tensor(2), Tensor(2)),
+            backend="triton",
+            platform="ascend-910b4",
+            max_num_configs=1,
+        )
+    )
+    source = compilation.artifact.primary_source
+    assert ">= 0" not in source
+
+
+def _gemm_bias_arrangement(a, b, bias, out):
+    out_arr = out.tile((64, 64))
+    a_arr = a.tile((64, 32)).tile((1, -1)).expand((-1, out_arr.shape[1]))
+    a_arr.dtype = a_arr.dtype.squeeze(0)
+    b_arr = b.tile((32, 64)).tile((-1, 1)).expand((out_arr.shape[0], -1))
+    b_arr.dtype = b_arr.dtype.squeeze(1)
+    bias_arr = bias[None, :].expand((out.shape[0], -1)).tile((64, 64))
+
+    return a_arr, b_arr, bias_arr, out_arr
+
+
+def _gemm_bias_application(a, b, bias, out):
+    acc = ntl.zeros(out.shape, dtype=ntl.float32)
+
+    for k in range(a.shape[0]):
+        acc += ntl.dot(a[k], b[k])
+
+    out = (acc + bias).to(ntl.float16)  # noqa: F841
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+def test_canonical_masks_hoist_1d_broadcast_load_and_match_torch_on_cuda(monkeypatch):
+    ascend_source = DEFAULT_COMPILER.compile(
+        CompileRequest(
+            arrangement=_gemm_bias_arrangement,
+            application=_gemm_bias_application,
+            tensors=(Tensor(2), Tensor(2), Tensor(1), Tensor(2)),
+            backend="triton",
+            platform="ascend-910b4",
+            max_num_configs=1,
+        )
+    ).artifact.primary_source
+    assert ">= 0" not in ascend_source
+    assert "tl.where(" in ascend_source
+    assert "tl.dot(tl.load(" in ascend_source
+
+    registry = PlatformRegistry()
+    registry.register(
+        PlatformProfile(
+            name="test-cuda-canonical-masks",
+            device_types=("cuda",),
+            backend_modes={"triton": frozenset({"jit"})},
+            metadata={
+                "triton_canonical_cdiv": True,
+                "triton_canonical_masks": True,
+                "triton_dot_accumulator": True,
+                "triton_rewrite_linalg_coordinates": True,
+            },
+        )
+    )
+    monkeypatch.setattr(
+        "ninetoothed.compiler.driver.resolve_compile_target",
+        lambda backend, **kwargs: resolve_target_context(
+            backend, platform="test-cuda-canonical-masks", registry=registry
+        ),
+    )
+    kernel = ninetoothed.make(
+        _gemm_bias_arrangement,
+        _gemm_bias_application,
+        (Tensor(2), Tensor(2), Tensor(1), Tensor(2)),
+        max_num_configs=1,
+    )
+    a = torch.randn((37, 45), device="cuda", dtype=torch.float16)
+    b = torch.randn((45, 53), device="cuda", dtype=torch.float16)
+    bias = torch.randn((53,), device="cuda", dtype=torch.float16)
+    out = torch.empty((37, 53), device="cuda", dtype=torch.float16)
+    kernel(a, b, bias, out)
+    torch.testing.assert_close(out, a @ b + bias, atol=0.05, rtol=0.05)

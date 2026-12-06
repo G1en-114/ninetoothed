@@ -702,7 +702,8 @@ def test_platform_profiles_apply_declared_compiler_constraints(compiler_registry
 def test_ascend_triton_profiles_bound_flat_launch_grid(platform):
     profile = default_platform_registry().get(platform)
     assert profile.metadata["triton_grid_limit"] == 65535
-    assert profile.metadata["triton_block_size"] == 512
+    assert profile.metadata["triton_block_size"] == 2048
+    assert profile.metadata["triton_persistent_programs"] == 80
 
     compilation = DEFAULT_COMPILER.compile(
         CompileRequest(
@@ -715,11 +716,11 @@ def test_ascend_triton_profiles_bound_flat_launch_grid(platform):
     )
 
     source = compilation.artifact.primary_source
-    assert "block = 512" in source
+    assert "block = 2048" in source
     assert "for ninetoothed_program_id in tl.range(tl.program_id(0)," in source
     assert ", tl.num_programs(0)):" in source
     assert "grid = (min(triton.cdiv(" in source
-    assert "max(1, 65535 // _ninetoothed_num_warps)),)" in source
+    assert "min(max(1, 65535 // _ninetoothed_num_warps), 80)),)" in source
     assert "if _ninetoothed_num_warps > 65535:" in source
 
 
