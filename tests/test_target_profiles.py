@@ -1,3 +1,5 @@
+from types import SimpleNamespace
+
 import pytest
 
 import ninetoothed.language as ntl
@@ -733,6 +735,17 @@ def test_ascendc_profiles_default_to_forty_blocks(platform):
 def test_ascend_profiles_cap_parallel_row_blocks(platform):
     metadata = default_platform_registry().get(platform).metadata
     assert metadata["triton_parallel_block_max_elements"] == 2048
+
+
+def test_parallel_row_block_budget_environment_override(monkeypatch):
+    from ninetoothed.backends.triton_reductions import parallel_block_max_elements
+
+    context = SimpleNamespace(
+        resolved_target=resolve_target_context("triton", platform="ascend-910b4")
+    )
+    assert parallel_block_max_elements(context) == 2048
+    monkeypatch.setenv("NINETOOTHED_TRITON_PARALLEL_BLOCK_MAX_ELEMENTS", "4096")
+    assert parallel_block_max_elements(context) == 4096
 
 
 @pytest.mark.parametrize(

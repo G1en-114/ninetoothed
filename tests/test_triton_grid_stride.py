@@ -92,6 +92,27 @@ def _compile(case, platform):
     )
 
 
+def test_environment_overrides_block_and_grid_limits(profiles, monkeypatch):
+    monkeypatch.setenv("NINETOOTHED_TRITON_BLOCK_SIZE", "64")
+    monkeypatch.setenv("NINETOOTHED_TRITON_GRID_LIMIT", "2")
+    source = _compile("flat", "bounded").artifact.primary_source
+    assert "block = 64" in source
+    assert "max(1, 2 // _ninetoothed_num_warps)" in source
+
+
+def test_persistent_program_cap_counts_programs_not_warps(profiles, monkeypatch):
+    monkeypatch.setenv("NINETOOTHED_TRITON_PERSISTENT_PROGRAMS", "40")
+    source = _compile("flat", "unbounded").artifact.primary_source
+    assert ", 40),)" in source
+
+
+def test_invalid_coordinate_override_is_rejected(profiles, monkeypatch):
+    monkeypatch.setenv("NINETOOTHED_TRITON_REWRITE_2D_COORDINATES", "maybe")
+
+    with pytest.raises(ValueError, match="expected 0, 1, false or true"):
+        _compile("flat", "bounded")
+
+
 def _inputs(case, device):
     if case == "flat":
         x = torch.arange(131, dtype=torch.float32, device=device)

@@ -22,6 +22,7 @@ budget uses the meta-parameter's upper bound, and columns padded past the width
 are replaced by the reduction identity before every reduction.
 """
 
+import os
 from dataclasses import replace
 from math import prod
 
@@ -573,6 +574,9 @@ def parallel_block_max_elements(context):
     value = dict(getattr(platform, "metadata", None) or {}).get(
         PARALLEL_BLOCK_PROFILE_KEY, MAX_PARALLEL_BLOCK_ELEMENTS
     )
+
+    if "NINETOOTHED_TRITON_PARALLEL_BLOCK_MAX_ELEMENTS" in os.environ:
+        value = int(os.environ["NINETOOTHED_TRITON_PARALLEL_BLOCK_MAX_ELEMENTS"])
 
     if isinstance(value, bool) or not isinstance(value, int) or value < 1:
         raise ValueError(
