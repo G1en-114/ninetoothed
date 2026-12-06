@@ -3,6 +3,7 @@
 import ast
 import keyword
 import math
+import os
 import re
 from dataclasses import dataclass, replace
 from typing import Any
@@ -11,7 +12,10 @@ from ninetoothed.backends.core import Target
 from ninetoothed.backends.emitters import ssa as common
 from ninetoothed.backends.emitters.base import EmitterTarget, ModuleRenderContext
 from ninetoothed.backends.emitters.expressions import replace_symbols
-from ninetoothed.backends.emitters.triton_optimizations import optimize_body
+from ninetoothed.backends.emitters.triton_optimizations import (
+    fuse_dot_accumulators,
+    optimize_body,
+)
 from ninetoothed.compiler.layout import LayoutTransfer, serialize_layout_transfer
 from ninetoothed.ir import Kernel, ssa
 from ninetoothed.naming import is_meta
@@ -51,7 +55,50 @@ def _target_metadata(kernel: Kernel) -> dict[str, Any]:
     target = dict(kernel.compiler_options.get("target", {}))
     profile = dict(target.get("profile", {}))
 
-    return dict(profile.get("metadata", {}))
+    metadata = dict(profile.get("metadata", {}))
+    overrides = {
+        "NINETOOTHED_TRITON_BLOCK_SIZE": "triton_block_size",
+        "NINETOOTHED_TRITON_GRID_LIMIT": "triton_grid_limit",
+        "NINETOOTHED_TRITON_PERSISTENT_PROGRAMS": "triton_persistent_programs",
+        "NINETOOTHED_TRITON_PARALLEL_BLOCK_MAX_ELEMENTS": "triton_parallel_block_max_elements",
+    }
+
+    for variable, key in overrides.items():
+        if variable in os.environ:
+            metadata[key] = int(os.environ[variable])
+
+    variable = "NINETOOTHED_TRITON_REWRITE_2D_COORDINATES"
+
+    if variable in os.environ:
+        value = os.environ[variable].lower()
+
+        if value not in {"0", "1", "false", "true"}:
+            raise ValueError(f"Invalid {variable}: expected 0, 1, false or true.")
+
+        metadata["triton_rewrite_2d_coordinates"] = value in {"1", "true"}
+        metadata["triton_rewrite_linalg_coordinates"] = value in {"1", "true"}
+    return metadata
+
+
+_CEIL_DIVISION = re.compile(
+    r"\((?P<extent>[A-Za-z_]\w*) - (?P<prior>\d+) - 1 \+ "
+    r"(?P<tile>\d+) - 1\) // (?P<divisor>\d+) \+ 1"
+)
+
+
+def _canonicalize_ceil_divisions(source: str, *, host: bool = False) -> str:
+    """Use cdiv for the frontend's positive tile count formula."""
+
+    def replace(match: re.Match[str]) -> str:
+        tile = int(match["tile"])
+
+        if tile > 0 and int(match["prior"]) + 1 == tile == int(match["divisor"]):
+            namespace = "triton" if host else "tl"
+
+            return f"{namespace}.cdiv({match['extent']}, {tile})"
+        return match[0]
+
+    return _CEIL_DIVISION.sub(replace, source)
 
 
 def _grid_stride_body(body: str, program_id: str) -> str:
@@ -586,6 +633,14 @@ class TritonTarget(EmitterTarget):
         body = common.rewrite_index_math(context.body, c_style=False)
         target_metadata = _target_metadata(kernel)
         grid_limit = target_metadata.get("triton_grid_limit")
+        persistent_programs = target_metadata.get("triton_persistent_programs")
+
+        if persistent_programs is not None:
+            persistent_programs = int(persistent_programs)
+
+            if persistent_programs < 1:
+                raise ValueError("Triton persistent programs must be positive.")
+
         group_size_m = kernel.compiler_options.get("backend_options", {}).get(
             "triton_group_size_m", target_metadata.get("triton_group_size_m", 8)
         )
@@ -633,10 +688,16 @@ class TritonTarget(EmitterTarget):
                 *context.outputs,
                 *context.shape_params,
             ),
-            rewrite_2d_coordinates=target_metadata.get(
-                "triton_rewrite_2d_coordinates", True
+            rewrite_2d_coordinates=(
+                target_metadata.get("triton_rewrite_linalg_coordinates", False)
+                if schedule.get("granularity") == "blocked-linalg"
+                else target_metadata.get("triton_rewrite_2d_coordinates", True)
             ),
         )
+
+        if target_metadata.get("triton_dot_accumulator", False):
+            body = fuse_dot_accumulators(body)
+
         params = ",\n    ".join(
             (
                 *context.variables,
@@ -681,7 +742,9 @@ class TritonTarget(EmitterTarget):
         has_explicit_program_grid = bool(
             context.vector_program or context.block_program or context.scalar_program
         )
-        uses_grid_stride_loop = grid_limit is not None and not (
+        uses_grid_stride_loop = (
+            grid_limit is not None or persistent_programs is not None
+        ) and not (
             schedule.get("granularity") == "blocked-linalg"
             and target_metadata.get("triton_grid_limit_exclude_linalg", False)
         )
@@ -782,14 +845,27 @@ class TritonTarget(EmitterTarget):
                 f"    mask = {mask}\n"
                 f"{common.indent_block(body, '    ')}"
             )
-            launch_guard = (
-                f"    if _ninetoothed_num_warps > {grid_limit}:\n"
-                '        raise ValueError("Triton num_warps cannot exceed the grid limit.")\n'
+
+            if grid_limit is not None:
+                launch_guard = (
+                    f"    if _ninetoothed_num_warps > {grid_limit}:\n"
+                    '        raise ValueError("Triton num_warps cannot exceed the grid limit.")\n'
+                )
+
+            cap = (
+                f"max(1, {grid_limit} // _ninetoothed_num_warps)"
+                if grid_limit is not None
+                else None
             )
-            launch_grid = (
-                f"(min({logical_total}, max(1, {grid_limit} // "
-                "_ninetoothed_num_warps)),)"
-            )
+
+            if persistent_programs is not None:
+                cap = (
+                    f"min({cap}, {persistent_programs})"
+                    if cap
+                    else str(persistent_programs)
+                )
+
+            launch_grid = f"(min({logical_total}, {cap}),)"
         elif not has_explicit_program_grid:
             program_count = f"triton.cdiv({context.grid_total}, block)"
             launch_grid = f"({program_count},)"
@@ -804,7 +880,7 @@ class TritonTarget(EmitterTarget):
 
         result = context.outputs[0] if context.outputs else "None"
 
-        return f'''"""Triton lowering generated by NineToothed from ssa.Program.
+        source = f'''"""Triton lowering generated by NineToothed from ssa.Program.
 
 Kernel: {kernel.kernel_name}
 Lowering IR: ssa.Program
@@ -818,6 +894,9 @@ from triton.language.extra import libdevice
 {_CAST_LIKE if "_nt_cast_like(" in body or "_nt_exp_input(" in body else ""}
 {_EXP_INPUT if "_nt_exp_input(" in body else ""}
 {_VECTOR_ELEMENT if "_nt_vector_element(" in body else ""}
+{_NT_FMOD if "_nt_fmod(" in body else ""}
+{_NT_NEARBYINT if "_nt_nearbyint(" in body else ""}
+{_NT_ERF if "_nt_erf(" in body else ""}
 
 @triton.jit
 def {kernel.kernel_name}_kernel(
@@ -837,6 +916,51 @@ def launch_{kernel.kernel_name}({launch_params}):
     )
     return {result}
 '''
+
+        if target_metadata.get("triton_canonical_cdiv", False):
+            kernel_source, launch_source = source.split(
+                f"def launch_{kernel.kernel_name}", 1
+            )
+
+            return _canonicalize_ceil_divisions(kernel_source) + (
+                f"def launch_{kernel.kernel_name}"
+                + _canonicalize_ceil_divisions(launch_source, host=True)
+            )
+        return source
+
+
+_NT_FMOD = """
+@triton.jit
+def _nt_fmod(x, y):
+    quotient = x.to(tl.float32) / y.to(tl.float32)
+    truncated = tl.where(quotient >= 0.0, tl.floor(quotient), tl.ceil(quotient))
+    remainder = tl.fma(-truncated, y.to(tl.float32), x.to(tl.float32))
+    correction = tl.where(x < 0, -tl.abs(y.to(tl.float32)), tl.abs(y.to(tl.float32)))
+    remainder = tl.where((remainder != 0.0) & ((remainder < 0.0) != (x < 0)), remainder + correction, remainder)
+    return tl.where((x == 0) | (tl.abs(y) == float('inf')), x, remainder).to(x.dtype)
+"""
+
+_NT_NEARBYINT = """
+@triton.jit
+def _nt_nearbyint(x):
+    value = x.to(tl.float32)
+    floor_value = tl.floor(value)
+    fraction = value - floor_value
+    odd = (floor_value - 2.0 * tl.floor(floor_value * 0.5)) != 0.0
+    rounded = tl.where((fraction > 0.5) | ((fraction == 0.5) & odd), floor_value + 1.0, floor_value)
+    return tl.where((rounded == 0.0) & (value < 0.0), -0.0, rounded).to(x.dtype)
+"""
+
+_NT_ERF = """
+@triton.jit
+def _nt_erf(x):
+    value = x.to(tl.float32)
+    magnitude = tl.abs(value)
+    t = 1.0 / (1.0 + 0.3275911 * magnitude)
+    polynomial = (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t
+    result = 1.0 - polynomial * tl.exp(-magnitude * magnitude)
+    return tl.where(value < 0.0, -result, result).to(x.dtype)
+"""
 
 
 def _render_index_expr(expression) -> str:

@@ -30,6 +30,31 @@ def optimize_body(
 
     body = _integer_cse(body, index_names, positive_tiles, reserved_names)
 
+    # CSE introduces scalar integer temporaries. Revisit index expressions so
+    # zero terms and identities exposed by those temporaries can disappear.
+    temporaries = {
+        target.id
+        for statement in ast.walk(ast.parse(body))
+        if isinstance(statement, ast.Assign)
+        for target in statement.targets
+        if isinstance(target, ast.Name) and target.id.startswith("_nt_div_")
+    }
+
+    if temporaries:
+        for _ in range(4):
+            simplifier = _IndexSimplifier(
+                set(index_names) | temporaries,
+                positive_tiles,
+                rewrite_2d_coordinates=rewrite_2d_coordinates,
+            )
+            simplifier.scalar_temporaries = temporaries
+            simplifier.visit(ast.parse(body))
+
+            if not simplifier.edits:
+                break
+
+            body = _apply_edits(body, simplifier.edits)
+
     tree = ast.parse(body)
     groups = []
     _collect_loads(tree.body, groups)
@@ -55,6 +80,78 @@ def optimize_body(
         indent = " " * start[1]
         edits.append((start, start, f"{name} = {ast.unparse(load)}\n{indent}"))
         edits.extend(_edit(use, name) for use in group.uses)
+
+    return _apply_edits(body, edits)
+
+
+def fuse_dot_accumulators(body: str) -> str:
+    """Fold a sole FP32 accumulator add into the preceding block dot."""
+    tree = ast.parse(body)
+    edits = []
+
+    def visit(statements):
+        initialized = {}
+
+        for statement in statements:
+            if isinstance(statement, ast.Assign) and len(statement.targets) == 1:
+                target = statement.targets[0]
+
+                if isinstance(target, ast.Name):
+                    initialized[target.id] = "tl.float32" in ast.unparse(
+                        statement.value
+                    )
+
+            if not isinstance(statement, ast.For):
+                continue
+
+            for first, second in zip(statement.body, statement.body[1:]):
+                if not (
+                    isinstance(first, ast.Assign)
+                    and isinstance(second, ast.Assign)
+                    and len(first.targets) == len(second.targets) == 1
+                    and isinstance(first.targets[0], ast.Name)
+                    and isinstance(first.value, ast.Call)
+                    and _tl_intrinsic(first.value.func) == "dot"
+                    and len(first.value.args) == 2
+                    and isinstance(second.value, ast.BinOp)
+                    and isinstance(second.value.op, ast.Add)
+                ):
+                    continue
+
+                dot_name = first.targets[0].id
+                pair = (second.value.left, second.value.right)
+                accumulator = next(
+                    (
+                        value.id
+                        for value, dot in (pair, pair[::-1])
+                        if isinstance(value, ast.Name)
+                        and isinstance(dot, ast.Name)
+                        and dot.id == dot_name
+                        and initialized.get(value.id, False)
+                    ),
+                    None,
+                )
+
+                if (
+                    accumulator is None
+                    or sum(
+                        isinstance(node, ast.Name)
+                        and isinstance(node.ctx, ast.Load)
+                        and node.id == dot_name
+                        for item in statement.body
+                        for node in ast.walk(item)
+                    )
+                    != 1
+                ):
+                    continue
+
+                arguments = ", ".join(ast.unparse(arg) for arg in first.value.args)
+                edits.append(_edit(first.value, f"tl.dot({arguments}, {accumulator})"))
+                edits.append(_edit(second.value, dot_name))
+
+            visit(statement.body)
+
+    visit(tree.body)
 
     return _apply_edits(body, edits)
 
@@ -182,6 +279,7 @@ class _IndexSimplifier(ast.NodeTransformer):
         self.positive_tiles = positive_tiles
         self.rewrite_2d_coordinates = rewrite_2d_coordinates
         self.loop_indices = set()
+        self.scalar_temporaries = set()
         self.edits = []
 
     def visit_For(self, node):
@@ -211,7 +309,10 @@ class _IndexSimplifier(ast.NodeTransformer):
             return type(node.value) is int
 
         if isinstance(node, ast.Name):
-            return node.id in self.positive_tiles | self.loop_indices
+            return (
+                node.id
+                in self.positive_tiles | self.loop_indices | self.scalar_temporaries
+            )
 
         if isinstance(node, ast.Call):
             return (

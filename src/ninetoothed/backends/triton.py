@@ -93,11 +93,12 @@ class TritonOptimizeSchedule(OptimizeSchedule):
                 ),
             )
 
-        del analysis, context
+        del analysis
 
         if schedule.get("granularity") != "blocked-linalg":
             return ()
-        return (
+
+        candidates = (
             ScheduleCandidate(
                 name="balanced",
                 schedule={
@@ -126,6 +127,36 @@ class TritonOptimizeSchedule(OptimizeSchedule):
                 },
                 tags=("throughput",),
             ),
+        )
+        preference = dict(
+            getattr(context.resolved_target.platform, "metadata", {}).get(
+                "triton_gemm_preferred", {}
+            )
+        )
+
+        if not preference:
+            return candidates
+
+        tile = {name: preference[name] for name in ("block_m", "block_n", "block_k")}
+
+        if any(
+            type(value) is not int or value < 16 or value % 16
+            for value in tile.values()
+        ):
+            raise ValueError(
+                "Preferred Triton GEMM tile dimensions must be 16-aligned integers."
+            )
+        return (
+            ScheduleCandidate(
+                name="platform-preferred",
+                schedule={
+                    "tile": tile,
+                    "num_warps": preference.get("num_warps", 4),
+                    "num_stages": preference.get("num_stages", 3),
+                },
+                tags=("platform-preferred", "tensor-core"),
+            ),
+            *candidates,
         )
 
     def optimization_policy(

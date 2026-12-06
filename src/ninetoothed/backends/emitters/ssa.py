@@ -2400,9 +2400,45 @@ def _render_unchecked_scalar_expr(
             op.attrs.get("callee", "")
         ):
             name = f"libdevice.{name}"
+
+        if target.backend.value == "triton":
+            metadata = (
+                ctx.kernel.compiler_options.get("target", {})
+                .get("profile", {})
+                .get("metadata", {})
+            )
+            fallbacks = metadata.get("triton_libdevice_fallbacks", ())
+
+            if name.startswith("libdevice.") and name[10:] in fallbacks:
+                function = name[10:]
+
+                if function == "isnan":
+                    return f"({args[0]} != {args[0]})"
+
+                if function == "isinf":
+                    return f"(tl.abs({args[0]}) == float('inf'))"
+                return f"_nt_{function}({', '.join(args)})"
+
+            if name == "erf" and metadata.get("triton_accurate_erf", False):
+                return f"_nt_erf({args[0]})"
         return target.call(name, args)
 
     args = target.coerce_binary_args(op, args, ctx)
+
+    if opcode in {"cmp.eq", "cmp.ne"} and target.vector_value_semantics:
+        for index, operand in enumerate(op.operands):
+            constant = ctx.operations.get(operand)
+
+            if (
+                constant is not None
+                and constant.opcode == "arith.constant"
+                and type(constant.attrs.get("value")) is bool
+                and ctx.value_types[op.operands[1 - index]].dtype == "bool"
+            ):
+                other = args[1 - index]
+                same = (opcode == "cmp.eq") == constant.attrs["value"]
+
+                return other if same else target.where(other, "False", "True")
 
     if name == "not":
         return f"({args[0]} == 0)"

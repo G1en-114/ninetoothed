@@ -7,7 +7,10 @@ import torch
 
 import ninetoothed.language as ntl
 from ninetoothed import Tensor, block_size
-from ninetoothed.backends.emitters.triton_optimizations import optimize_body
+from ninetoothed.backends.emitters.triton_optimizations import (
+    fuse_dot_accumulators,
+    optimize_body,
+)
 from ninetoothed.compiler import DEFAULT_COMPILER, CompileRequest
 
 
@@ -17,6 +20,29 @@ def _optimize(body, *, positive_tiles=frozenset({"B"})):
         index_names={"index", "offsets", "B", "unknown_tile"} | set(positive_tiles),
         positive_tiles=set(positive_tiles),
         reserved_names={"_nt_load_0"},
+    )
+
+
+def test_dot_accumulator_fusion_requires_single_use_and_fp32_initializer():
+    body = """\
+acc = tl.full((64, 64), 0.0, tl.float32)
+for k in range(4):
+    product = tl.dot(a, b)
+    next_value = acc + product
+    acc = next_value
+"""
+    fused = fuse_dot_accumulators(body)
+    assert "tl.dot(a, b, acc)" in fused
+    assert "next_value = product" in fused
+    assert fuse_dot_accumulators(
+        body.replace("tl.float32", "tl.float16")
+    ) == body.replace("tl.float32", "tl.float16")
+    assert fuse_dot_accumulators(
+        body.replace(
+            "    acc = next_value", "    extra = product\n    acc = next_value"
+        )
+    ) == body.replace(
+        "    acc = next_value", "    extra = product\n    acc = next_value"
     )
 
 
