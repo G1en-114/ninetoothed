@@ -401,6 +401,14 @@ def _meta_full_row_arrangement(x, out):
     return x.tile((1, BLOCK)), out.tile((1, BLOCK))
 
 
+def _meta_input_witness_arrangement(x, scale, out):
+    return x.tile((1, BLOCK)), scale.tile((1,)), out.tile((1, BLOCK))
+
+
+def _row_scale_with_input(x, scale, out):
+    out = x / ntl.max(x, axis=1)[:, None] * scale[:, None]  # noqa: F841
+
+
 def _row_scale(x, out):
     out = x / ntl.max(x, axis=1)[:, None]  # noqa: F841
 
@@ -442,6 +450,15 @@ def test_meta_widths_reject_full_row_outputs_without_single_tile_constraint():
     ).row_width_specialization
 
     assert specialization is None
+
+
+def test_meta_width_input_witness_does_not_specialize():
+    compilation = _compile(
+        _meta_input_witness_arrangement,
+        _row_scale_with_input,
+        (Tensor(2), Tensor(1), Tensor(2)),
+    )
+    assert compilation.row_width_specialization is None
 
 
 @functools.cache

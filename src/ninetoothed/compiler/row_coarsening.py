@@ -239,10 +239,15 @@ def _meta_width_specialization(request, compilation, extent, shapes):
 
             if source[1] not in symbols:
                 symbols.append(source[1])
-        elif shape == ("1",) and attrs.get("source_ndim") == 1:
+        elif (
+            tensor.name in compilation.launch_abi.outputs
+            and shape == ("1",)
+            and attrs.get("source_ndim") == 1
+        ):
             has_single_tile_row = True
         elif (
-            shape == ("1", "1")
+            tensor.name in compilation.launch_abi.outputs
+            and shape == ("1", "1")
             and attrs.get("source_ndim") == 2
             and len(source) == 2
             and source[1] == "1"

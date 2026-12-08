@@ -42,6 +42,10 @@ def _copysign_scalar_zero(y, out):
     out = ntl.libdevice.copysign(0.0, y)  # noqa: F841
 
 
+def _copysign_scalar_sign(x, out):
+    out = ntl.libdevice.copysign(x, -0.0)  # noqa: F841
+
+
 def _copysign_tensors(x, y, out):
     out = ntl.libdevice.copysign(x, y)  # noqa: F841
 
@@ -84,15 +88,44 @@ def _launch(function, *tensors):
 
 @pytest.mark.parametrize(
     "application,helper",
-    [(_erf, "_nt_erf"), (_nearbyint, "_nt_nearbyint"), (_fmod, "_nt_fmod")],
+    [(_erf, "_nt_erf"), (_nearbyint, "_nt_nearbyint")],
 )
 def test_helpers_are_emitted_only_when_used(application, helper):
     source, _ = _compile(application, 3 if application is _fmod else 2)
     assert f"def {helper}(" in source
     assert source.count(f"def {helper}(") == 1
 
-    for other in {"_nt_erf", "_nt_nearbyint", "_nt_fmod"} - {helper}:
+    for other in {"_nt_erf", "_nt_nearbyint"} - {helper}:
         assert f"def {other}(" not in source
+
+
+def test_fmod_is_not_an_ascend_fallback():
+    for platform in ("ascend-910b3", "ascend-910b4"):
+        context = resolve_target_context("triton", platform=platform)
+        assert "fmod" not in context.platform.metadata["triton_libdevice_fallbacks"]
+
+    source, _ = _compile(_fmod, 3)
+    assert "_nt_fmod" not in source
+    assert "libdevice.fmod" in source
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_fmod_without_fallback_handles_large_quotients_and_exact_multiples(dtype):
+    _, launch = _compile(_fmod, 3)
+    values = torch.tensor(
+        [1e10, -(2**40 + 3), -25.671875, 0.0] * 8,
+        device="cuda",
+        dtype=dtype,
+    )
+    divisors = torch.tensor(
+        [3.0, 7.0, 6.41796875, -2.0] * 8, device="cuda", dtype=dtype
+    )
+    output = torch.empty_like(values)
+    _launch(launch, values, divisors, output)
+    expected = torch.fmod(values, divisors)
+    torch.testing.assert_close(output, expected, atol=0, rtol=0, equal_nan=True)
+    assert torch.equal(torch.signbit(output[2::4]), torch.signbit(expected[2::4]))
 
 
 def test_canonical_cdiv_preserves_zero_and_positive_extents():
@@ -112,6 +145,23 @@ def test_canonical_cdiv_preserves_zero_and_positive_extents():
         == "v3 = tl.cdiv(n, BK)"
     )
     assert _canonicalize_ceil_divisions(symbolic) == symbolic
+
+
+@pytest.mark.parametrize(
+    "expression",
+    (
+        "2 * (n - 31 - 1 + 32 - 1) // 32 + 1",
+        "7 - (n - 31 - 1 + 32 - 1) // 32 + 1",
+        "(n - 31 - 1 + 32 - 1) // 32 + 10",
+    ),
+)
+def test_canonical_cdiv_respects_expression_precedence(expression):
+    rewritten = _canonicalize_ceil_divisions(expression)
+
+    for n in (0, 1, 31, 32, 65):
+        assert eval(rewritten, {"tl": __import__("triton"), "n": n}) == eval(
+            expression, {"n": n}
+        )
 
 
 def test_ascend_profile_keeps_unit_row_reduction_schedule():
@@ -208,6 +258,24 @@ def test_erf_fallback_matches_torch_on_cuda(dtype):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+def test_erf_fallback_small_values_and_signed_zero_on_cuda(dtype):
+    _, launch = _compile(_erf, 2)
+    values = torch.tensor(
+        [1e-8, 1e-6, -0.0, 0.0, -6.0, 6.0, -math.inf, math.inf] * 4,
+        device="cuda",
+        dtype=dtype,
+    )
+    output = torch.empty_like(values)
+    _launch(launch, values, output)
+    expected = torch.erf(values)
+    torch.testing.assert_close(
+        output, expected, atol=2e-3 if dtype != torch.float32 else 1e-7, rtol=1e-4
+    )
+    assert torch.equal(torch.signbit(output), torch.signbit(expected))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
 def test_nearbyint_ties_and_signed_zero_on_cuda():
     _, launch = _compile(_nearbyint, 2)
     values = torch.tensor([-2.5, -1.5, -0.5, 0.5, 1.5, 2.5] * 6, device="cuda")
@@ -218,22 +286,20 @@ def test_nearbyint_ties_and_signed_zero_on_cuda():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
-def test_fmod_fallback_signs_and_near_multiples_on_cuda():
-    _, launch = _compile(_fmod, 3)
-    divisor = torch.linspace(0.5, 3.5, 4096, device="cuda")
-    dividend = torch.nextafter(17 * divisor, torch.full_like(divisor, -math.inf))
-    dividend[::2] = -dividend[::2]
-    divisor[::3] = -divisor[::3]
-    dividend = torch.cat(
-        (dividend, torch.tensor([0.0, 1.0, math.inf, math.inf], device="cuda"))
+def test_nearbyint_fp64_large_values_on_cuda():
+    _, launch = _compile(_nearbyint, 2)
+    values = torch.tensor(
+        [2**40 + 1, -(2**40 + 1), 2.5, -0.5, math.inf, -math.inf, math.nan, 0.0] * 4,
+        device="cuda",
+        dtype=torch.float64,
     )
-    divisor = torch.cat(
-        (divisor, torch.tensor([-2.0, math.inf, 2.0, math.inf], device="cuda"))
-    )
-    output = torch.empty_like(dividend)
-    _launch(launch, dividend, divisor, output)
+    output = torch.empty_like(values)
+    _launch(launch, values, output)
     torch.testing.assert_close(
-        output, torch.fmod(dividend, divisor), atol=1e-5, rtol=1e-5, equal_nan=True
+        output, torch.round(values), atol=0, rtol=0, equal_nan=True
+    )
+    assert torch.equal(
+        torch.signbit(output[:4]), torch.signbit(torch.round(values[:4]))
     )
 
 
@@ -266,6 +332,33 @@ def test_copysign_fallback_handles_scalars_and_signed_zero_on_cuda():
     expected_two = torch.copysign(magnitudes, signs)
     assert torch.equal(out_two, expected_two)
     assert torch.equal(torch.signbit(out_two), torch.signbit(expected_two))
+
+    _, launch_sign = _compile(_copysign_scalar_sign, 2)
+    out_sign = torch.empty_like(magnitudes)
+    _launch(launch_sign, magnitudes, out_sign)
+    expected_sign = torch.copysign(magnitudes, torch.full_like(magnitudes, -0.0))
+    assert torch.equal(out_sign, expected_sign)
+    assert torch.equal(torch.signbit(out_sign), torch.signbit(expected_sign))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+@pytest.mark.parametrize(
+    "dtype", [torch.float16, torch.bfloat16, torch.float32, torch.float64]
+)
+def test_copysign_preserves_nan_sign_bits_on_cuda(dtype):
+    _, launch = _compile(_copysign_tensors, 3)
+    values = torch.tensor(
+        [0.0, -0.0, math.nan, -math.nan, math.inf, -math.inf, 1.5, -2.0] * 4,
+        device="cuda",
+        dtype=dtype,
+    )
+    signs = values.roll(2)
+    output = torch.empty_like(values)
+    _launch(launch, values, signs, output)
+    expected = torch.copysign(values, signs)
+    assert torch.equal(torch.isnan(output), torch.isnan(expected))
+    assert torch.equal(torch.signbit(output), torch.signbit(expected))
+    torch.testing.assert_close(output, expected, atol=0, rtol=0, equal_nan=True)
 
 
 def test_ascend_gemm_canonical_masks_drop_nonnegative_guards():
@@ -316,7 +409,7 @@ def test_canonical_masks_hoist_1d_broadcast_load_and_match_torch_on_cuda(monkeyp
         )
     ).artifact.primary_source
     assert ">= 0" not in ascend_source
-    assert "tl.where(" in ascend_source
+    assert "_nt_where_like(" in ascend_source
     assert "tl.dot(tl.load(" in ascend_source
 
     registry = PlatformRegistry()

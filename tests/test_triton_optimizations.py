@@ -1,4 +1,7 @@
 import ast
+import importlib.util
+import tempfile
+from pathlib import Path
 from textwrap import dedent
 from types import SimpleNamespace
 
@@ -8,6 +11,7 @@ import torch
 import ninetoothed.language as ntl
 from ninetoothed import Tensor, block_size
 from ninetoothed.backends.emitters.triton_optimizations import (
+    canonicalize_masks_and_broadcast_loads,
     fuse_dot_accumulators,
     optimize_body,
 )
@@ -49,6 +53,97 @@ for k in range(4):
         "tl.where(condition, tl.full((64, 64), 0.0, tl.float32), tl.full((64, 64), 0.0, tl.float16))",
     )
     assert fuse_dot_accumulators(mixed) == mixed
+
+
+def test_dot_accumulator_fusion_rejects_loop_and_branch_overwrites():
+    base = "acc = tl.full((64, 64), 0, tl.float32)\nfor k in range(4):\n    d = tl.dot(a, b)\n    next_acc = acc + d\n    acc = next_acc\n"
+    assert "tl.dot(a, b, acc)" in fuse_dot_accumulators(base)
+    narrowed = base.replace("    d =", "    acc = acc.to(tl.float16)\n    d =")
+    assert fuse_dot_accumulators(narrowed) == narrowed
+    branched = base.replace("for k", "if flag:\n    acc = acc.to(tl.float16)\nfor k")
+    assert fuse_dot_accumulators(branched) == branched
+    overwritten = base.replace(
+        "    d =", "    acc = tl.full((64, 64), 2, tl.float32)\n    d ="
+    )
+    assert fuse_dot_accumulators(overwritten) == overwritten
+    aliased_end = base.replace("acc = next_acc", "acc = other_acc")
+    assert fuse_dot_accumulators(aliased_end) == aliased_end
+
+
+def _canonical(body, *, outer=()):
+    return canonicalize_masks_and_broadcast_loads(
+        dedent(body),
+        nonnegative_names={"k", "i", "j", "M", "N", "B"},
+        positive_tiles={"B", "N"},
+        outer_grid_bounds=outer,
+    )
+
+
+def test_outer_grid_bound_checks_inner_divisor():
+    body = (
+        "v = tl.load(p, mask=(tl.program_id(0) // 2 < M) & (i[:, None] < M), other=0.0)"
+    )
+    assert "// 2 < M" in _canonical(body, outer=("M", "N"))
+    matching = body.replace("// 2", "// N")
+    assert "// N < M" not in _canonical(matching, outer=("M", "N"))
+
+
+def test_mask_facts_invalidate_across_loop_and_branch_assignments():
+    body = """\
+    for step in range(2):
+        k = k - 5
+        v = tl.load(p, mask=(k >= 0) & (i[:, None] < M), other=0.0)
+    if flag:
+        k = k - 100
+    w = tl.load(p, mask=(k >= 0) & (i[:, None] < M), other=0.0)
+    """
+    assert _canonical(body).count("k >= 0") == 2
+
+
+def test_unknown_broadcast_rank_and_mixed_axis_clause_are_kept():
+    high_rank = "v = tl.load(p + i[:, None, None], mask=(i[:, None, None] < M) & (j[None, None, :] >= 0), other=0.0)"
+    assert "j[None, None, :] >= 0" in _canonical(high_rank)
+    mixed = "v = tl.load(p + i[:, None], mask=(i[:, None] < M) & (i[:, None] + j[None, :] < N), other=0.0)"
+    assert "_nt_where_like" not in _canonical(mixed)
+
+
+def test_hoisted_load_uses_dtype_preserving_where():
+    body = "v = tl.load(p + j[None, :], mask=(j[None, :] < N) & (i[:, None] < M), other=0.0)"
+    result = _canonical(body)
+    assert "_nt_where_like(" in result
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+def test_integer_broadcast_load_hoisting_preserves_int32_on_cuda():
+    body = _canonical("""\
+    i = tl.arange(0, 32)
+    j = tl.arange(0, 32)
+    v = tl.load(p + j[None, :], mask=(j[None, :] < 32) & (i[:, None] < M), other=0.0)
+    tl.store(out + i[:, None] * 32 + j[None, :], v)
+    """)
+    assert "_nt_where_like(" in body
+    source = (
+        "import triton\nimport triton.language as tl\n"
+        "@triton.jit\ndef _nt_where_like(condition, value, other):\n"
+        "    return tl.where(condition, value, tl.full((), other, value.dtype))\n"
+        "@triton.jit\ndef kernel(p, out, M):\n"
+        + "\n".join("    " + line for line in body.splitlines())
+        + "\n"
+    )
+
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / "int_load_hoist.py"
+        path.write_text(source)
+        spec = importlib.util.spec_from_file_location("int_load_hoist", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        values = torch.arange(32, device="cuda", dtype=torch.int32) + 2**25
+        output = torch.empty((32, 32), device="cuda", dtype=torch.int32)
+        module.kernel[(1,)](values, output, 17)
+
+    expected = values.expand(32, -1).clone()
+    expected[17:] = 0
+    assert torch.equal(output, expected)
 
 
 @pytest.mark.parametrize(

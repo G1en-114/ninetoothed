@@ -2409,7 +2409,11 @@ def _render_unchecked_scalar_expr(
             )
             fallbacks = metadata.get("triton_libdevice_fallbacks", ())
 
-            if name.startswith("libdevice.") and name[10:] in fallbacks:
+            if (
+                name.startswith("libdevice.")
+                and name[10:] in fallbacks
+                and name[10:] in {"copysign", "isnan", "isinf", "nearbyint"}
+            ):
                 function = name[10:]
 
                 if function == "isnan":

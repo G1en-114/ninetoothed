@@ -137,9 +137,21 @@ def fuse_dot_accumulators(body: str) -> str:
                     initialized[target.id] = fp32_value(statement.value)
 
             if not isinstance(statement, ast.For):
+                if isinstance(statement, (ast.If, ast.While)):
+                    for node in ast.walk(statement):
+                        if isinstance(node, ast.Name) and isinstance(
+                            node.ctx, ast.Store
+                        ):
+                            initialized.pop(node.id, None)
+
+                    visit(statement.body)
+                    visit(statement.orelse)
+
                 continue
 
-            for first, second in zip(statement.body, statement.body[1:]):
+            for position, (first, second) in enumerate(
+                zip(statement.body, statement.body[1:])
+            ):
                 if not (
                     isinstance(first, ast.Assign)
                     and isinstance(second, ast.Assign)
@@ -180,11 +192,76 @@ def fuse_dot_accumulators(body: str) -> str:
                 ):
                     continue
 
+                # A loop-carried accumulator may be narrowed or replaced before
+                # the dot on this or a later iteration. Only its matched update
+                # may write it in this loop.
+                writes = [
+                    (index, node)
+                    for index, item in enumerate(statement.body)
+                    for node in ast.walk(item)
+                    if isinstance(node, ast.Name)
+                    and isinstance(node.ctx, ast.Store)
+                    and node.id == accumulator
+                ]
+                allowed = {position + 1}
+
+                if len(writes) == 1 and writes[0][0] > position + 1:
+                    update_index = writes[0][0]
+                    update = statement.body[update_index]
+                    fp32_names = {second.targets[0].id}
+
+                    for item in statement.body[position + 2 : update_index]:
+                        if (
+                            isinstance(item, ast.Assign)
+                            and len(item.targets) == 1
+                            and isinstance(item.targets[0], ast.Name)
+                        ):
+                            target_id = item.targets[0].id
+
+                            if (
+                                isinstance(item.value, ast.Name)
+                                and item.value.id in fp32_names
+                            ) or fp32_value(item.value):
+                                fp32_names.add(target_id)
+                            else:
+                                fp32_names.discard(target_id)
+                        else:
+                            for node in ast.walk(item):
+                                if isinstance(node, ast.Name) and isinstance(
+                                    node.ctx, ast.Store
+                                ):
+                                    fp32_names.discard(node.id)
+
+                    if (
+                        update_index == len(statement.body) - 1
+                        and isinstance(update, ast.Assign)
+                        and len(update.targets) == 1
+                        and isinstance(update.targets[0], ast.Name)
+                        and update.targets[0].id == accumulator
+                        and isinstance(update.value, ast.Name)
+                        and update.value.id in fp32_names
+                    ):
+                        allowed.add(update_index)
+
+                if any(index not in allowed for index, _ in writes):
+                    continue
+
+                if any(
+                    isinstance(node, ast.Attribute) and node.attr in {"int8", "uint8"}
+                    for arg in first.value.args
+                    for node in ast.walk(arg)
+                ):
+                    continue
+
                 arguments = ", ".join(ast.unparse(arg) for arg in first.value.args)
                 edits.append(_edit(first.value, f"tl.dot({arguments}, {accumulator})"))
                 edits.append(_edit(second.value, dot_name))
 
             visit(statement.body)
+
+            for node in ast.walk(statement):
+                if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+                    initialized.pop(node.id, None)
 
     visit(tree.body)
 
@@ -1237,8 +1314,13 @@ def canonicalize_masks_and_broadcast_loads(
 ) -> str:
     """Drop proven-redundant mask clauses and hoist 1-D broadcast loads."""
     tree = ast.parse(body)
-    nonneg_base = frozenset(nonnegative_names) | frozenset(positive_tiles)
-    pos_tiles = frozenset(positive_tiles)
+    nonneg_base = set(nonnegative_names) | set(positive_tiles)
+    assigned_anywhere = {
+        node.id
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del))
+    }
+    pos_tiles = frozenset(positive_tiles) - assigned_anywhere
     outer_bounds = tuple(
         ast.parse(expr, mode="eval").body for expr in outer_grid_bounds
     )
@@ -1247,11 +1329,10 @@ def canonicalize_masks_and_broadcast_loads(
         axes = set()
 
         for part in ast.walk(node):
-            if (
-                isinstance(part, ast.Subscript)
-                and isinstance(part.slice, ast.Tuple)
-                and len(part.slice.elts) == 2
-            ):
+            if isinstance(part, ast.Subscript) and isinstance(part.slice, ast.Tuple):
+                if len(part.slice.elts) != 2:
+                    return None
+
                 first, second = part.slice.elts
 
                 if (
@@ -1266,6 +1347,13 @@ def canonicalize_masks_and_broadcast_loads(
                     and first.value is None
                 ):
                     axes.add(1)
+                elif any(
+                    isinstance(item, ast.Slice)
+                    or isinstance(item, ast.Constant)
+                    and item.value is None
+                    for item in part.slice.elts
+                ):
+                    return None
         return frozenset(axes)
 
     def _is_positive_tile(node):
@@ -1323,7 +1411,7 @@ def canonicalize_masks_and_broadcast_loads(
             return type(node.value) is int and node.value >= 0
 
         if isinstance(node, ast.Name):
-            return node.id in nonneg_base or node.id in extra_nonneg
+            return node.id in extra_nonneg
 
         if isinstance(node, ast.BinOp):
             return (
@@ -1517,6 +1605,17 @@ def canonicalize_masks_and_broadcast_loads(
         ):
             return False
 
+        inner_pair = _cdiv_pair(clause.left.right, cdiv_defs)
+        grid_pair = _cdiv_pair(outer_bounds[1], cdiv_defs)
+
+        if not (
+            _same(clause.left.right, outer_bounds[1])
+            or inner_pair is not None
+            and grid_pair is not None
+            and all(_same(left, right) for left, right in zip(inner_pair, grid_pair))
+        ):
+            return False
+
         outer_pair = _cdiv_pair(outer_bounds[0], cdiv_defs)
         upper_pair = _cdiv_pair(clause.comparators[0], cdiv_defs)
 
@@ -1544,6 +1643,10 @@ def canonicalize_masks_and_broadcast_loads(
 
         clauses = _flatten_and(mask_kw.value)
         original_axes = _broadcast_axes(mask_kw.value)
+
+        if original_axes is None:
+            return node
+
         tiled_bounds = [
             bound
             for clause in clauses
@@ -1602,7 +1705,12 @@ def canonicalize_masks_and_broadcast_loads(
         ptr_axes = _broadcast_axes(node.args[0]) if node.args else frozenset()
         other_kw = next((kw for kw in node.keywords if kw.arg == "other"), None)
 
-        if not ptr_axes or other_kw is None:
+        if (
+            not ptr_axes
+            or other_kw is None
+            or not isinstance(other_kw.value, ast.Constant)
+            or not isinstance(other_kw.value.value, (int, float, bool))
+        ):
             if reduced and _broadcast_axes(_rebuild_and(reduced)) == original_axes:
                 mask_kw.value = _rebuild_and(reduced)
             return node
@@ -1613,7 +1721,11 @@ def canonicalize_masks_and_broadcast_loads(
         for clause in reduced:
             clause_axes = _broadcast_axes(clause)
 
-            if clause_axes and not clause_axes.issubset(ptr_axes):
+            if (
+                clause_axes
+                and ptr_axes is not None
+                and clause_axes.isdisjoint(ptr_axes)
+            ):
                 hoist.append(clause)
             else:
                 keep.append(clause)
@@ -1629,14 +1741,32 @@ def canonicalize_masks_and_broadcast_loads(
             return node
 
         return ast.Call(
-            func=ast.Attribute(
-                value=ast.Name(id="tl", ctx=ast.Load()),
-                attr="where",
-                ctx=ast.Load(),
-            ),
+            func=ast.Name(id="_nt_where_like", ctx=ast.Load()),
             args=[_rebuild_and(hoist), node, other_kw.value],
             keywords=[],
         )
+
+    def _assigned(statements):
+        return {
+            node.id
+            for statement in statements
+            for node in ast.walk(statement)
+            if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del))
+        }
+
+    def _invalidate(names, nonneg, cdiv, sub1):
+        nonneg.difference_update(names)
+
+        for facts in (cdiv, sub1):
+            for name, value in tuple(facts.items()):
+                values = value if isinstance(value, tuple) else (value,)
+
+                if name in names or any(
+                    isinstance(node, ast.Name) and node.id in names
+                    for item in values
+                    for node in ast.walk(item)
+                ):
+                    facts.pop(name, None)
 
     def _visit_block(statements, extra_nonneg, cdiv_defs, sub1_defs):
         local_nonneg = set(extra_nonneg)
@@ -1645,6 +1775,12 @@ def canonicalize_masks_and_broadcast_loads(
 
         for statement in statements:
             if isinstance(statement, ast.For):
+                assigned = _assigned(statement.body + statement.orelse) | {
+                    node.id
+                    for node in ast.walk(statement.target)
+                    if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store)
+                }
+                _invalidate(assigned, local_nonneg, local_cdiv, local_sub1)
                 loop_nonneg = set(local_nonneg)
 
                 if (
@@ -1667,11 +1803,18 @@ def canonicalize_masks_and_broadcast_loads(
 
                 _visit_block(statement.body, loop_nonneg, local_cdiv, local_sub1)
                 _visit_block(statement.orelse, local_nonneg, local_cdiv, local_sub1)
+                _invalidate(assigned, local_nonneg, local_cdiv, local_sub1)
                 continue
 
             if isinstance(statement, (ast.If, ast.While)):
+                assigned = _assigned(statement.body + statement.orelse)
+
+                if isinstance(statement, ast.While):
+                    _invalidate(assigned, local_nonneg, local_cdiv, local_sub1)
+
                 _visit_block(statement.body, local_nonneg, local_cdiv, local_sub1)
                 _visit_block(statement.orelse, local_nonneg, local_cdiv, local_sub1)
+                _invalidate(assigned, local_nonneg, local_cdiv, local_sub1)
                 continue
 
             class CallRewriter(ast.NodeTransformer):
@@ -1688,6 +1831,7 @@ def canonicalize_masks_and_broadcast_loads(
                 and isinstance(statement.targets[0], ast.Name)
             ):
                 target_id = statement.targets[0].id
+                _invalidate({target_id}, local_nonneg, local_cdiv, local_sub1)
                 pair = _cdiv_pair(statement.value, local_cdiv)
 
                 if pair is not None:
@@ -1711,7 +1855,7 @@ def canonicalize_masks_and_broadcast_loads(
                     local_nonneg.discard(target_id)
                     local_sub1.pop(target_id, None)
 
-    _visit_block(tree.body, set(), {}, {})
+    _visit_block(tree.body, nonneg_base, {}, {})
     ast.fix_missing_locations(tree)
 
     return ast.unparse(tree)

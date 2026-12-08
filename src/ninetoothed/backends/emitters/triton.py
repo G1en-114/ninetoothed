@@ -81,46 +81,89 @@ def _target_metadata(kernel: Kernel) -> dict[str, Any]:
     return metadata
 
 
-_CEIL_DIVISION = re.compile(
-    r"\((?P<extent>[A-Za-z_]\w*) - (?P<prior>\d+) - 1 \+ "
-    r"(?P<tile>\d+) - 1\) // (?P<divisor>\d+) \+ 1"
-)
-_SYMBOLIC_CEIL_DIVISION = re.compile(
-    r"\(\(?(?P<extent>[A-Za-z_]\w*)\)? - 1\) // "
-    r"(?P<divisor>[A-Za-z_]\w*) \+ 1"
-)
-
-
 def _canonicalize_ceil_divisions(
     source: str, *, host: bool = False, positive_tiles=frozenset()
 ) -> str:
     """Use cdiv for the frontend's positive tile count formula."""
 
-    def replace(match: re.Match[str]) -> str:
-        tile = int(match["tile"])
+    def integer(node, value):
+        return (
+            isinstance(node, ast.Constant)
+            and type(node.value) is int
+            and node.value == value
+        )
 
-        if tile > 0 and int(match["prior"]) + 1 == tile == int(match["divisor"]):
-            namespace = "triton" if host else "tl"
+    def binop(node, kind):
+        return isinstance(node, ast.BinOp) and isinstance(node.op, kind)
 
-            return f"{namespace}.cdiv({match['extent']}, {tile})"
-        return match[0]
+    def replacement(node):
+        if not (
+            binop(node, ast.Add)
+            and integer(node.right, 1)
+            and binop(node.left, ast.FloorDiv)
+        ):
+            return None
 
-    source = _CEIL_DIVISION.sub(replace, source)
+        numerator, divisor = node.left.left, node.left.right
 
-    def replace_symbolic(match: re.Match[str]) -> str:
-        if match["divisor"] not in positive_tiles:
-            return match[0]
+        if binop(numerator, ast.Sub) and integer(numerator.right, 1):
+            inner = numerator.left
 
-        namespace = "triton" if host else "tl"
+            if (
+                binop(inner, ast.Add)
+                and binop(inner.left, ast.Sub)
+                and integer(inner.left.right, 1)
+                and binop(inner.left.left, ast.Sub)
+                and isinstance(inner.left.left.left, ast.Name)
+                and isinstance(inner.left.left.right, ast.Constant)
+                and type(inner.left.left.right.value) is int
+                and integer(inner.right, getattr(divisor, "value", None))
+                and integer(divisor, inner.left.left.right.value + 1)
+            ):
+                return inner.left.left.left, divisor
 
-        return f"{namespace}.cdiv({match['extent']}, {match['divisor']})"
+            if (
+                isinstance(divisor, ast.Name)
+                and divisor.id in positive_tiles
+                and isinstance(inner, ast.Name)
+            ):
+                return inner, divisor
+        return None
 
-    return "".join(
-        _SYMBOLIC_CEIL_DIVISION.sub(replace_symbolic, line)
-        if re.match(r"^\s*(?:v\d+|_nt_div_\d+)\s*=", line)
-        else line
-        for line in source.splitlines(keepends=True)
+    tree = ast.parse(
+        source, mode="eval" if "\n" not in source and "=" not in source else "exec"
     )
+    lines = source.splitlines(keepends=True)
+    offsets = [0]
+
+    for line in lines:
+        offsets.append(offsets[-1] + len(line.encode()))
+
+    edits = []
+
+    for node in ast.walk(tree):
+        pair = replacement(node) if isinstance(node, ast.BinOp) else None
+
+        if pair is None:
+            continue
+
+        extent, divisor = pair
+        start = offsets[node.lineno - 1] + node.col_offset
+        end = offsets[node.end_lineno - 1] + node.end_col_offset
+        namespace = "triton" if host else "tl"
+        edits.append(
+            (
+                start,
+                end,
+                f"{namespace}.cdiv({ast.unparse(extent)}, {ast.unparse(divisor)})".encode(),
+            )
+        )
+
+    data = source.encode()
+
+    for start, end, value in sorted(edits, reverse=True):
+        data = data[:start] + value + data[end:]
+    return data.decode()
 
 
 def _grid_stride_body(body: str, program_id: str) -> str:
@@ -951,9 +994,9 @@ from math import floor
 from triton.language.extra import libdevice
 {_RUNTIME_REDUCTION_IDENTITY if "_nt_reduction_identity(" in body else ""}
 {_CAST_LIKE if "_nt_cast_like(" in body or "_nt_exp_input(" in body else ""}
+{_NT_WHERE_LIKE if "_nt_where_like(" in body else ""}
 {_EXP_INPUT if "_nt_exp_input(" in body else ""}
 {_VECTOR_ELEMENT if "_nt_vector_element(" in body else ""}
-{_NT_FMOD if "_nt_fmod(" in body else ""}
 {_NT_COPYSIGN if "_nt_copysign(" in body else ""}
 {_NT_NEARBYINT if "_nt_nearbyint(" in body else ""}
 {_NT_ERF if "_nt_erf(" in body else ""}
@@ -985,38 +1028,52 @@ def launch_{kernel.kernel_name}({launch_params}):
             return _canonicalize_ceil_divisions(
                 kernel_source, positive_tiles=positive_tiles
             ) + (
-                f"def launch_{kernel.kernel_name}"
-                + _canonicalize_ceil_divisions(
-                    launch_source, host=True, positive_tiles=positive_tiles
+                _canonicalize_ceil_divisions(
+                    f"def launch_{kernel.kernel_name}" + launch_source,
+                    host=True,
+                    positive_tiles=positive_tiles,
                 )
             )
         return source
 
 
-_NT_FMOD = """
-@triton.jit
-def _nt_fmod(x, y):
-    quotient = x.to(tl.float32) / y.to(tl.float32)
-    truncated = tl.where(quotient >= 0.0, tl.floor(quotient), tl.ceil(quotient))
-    remainder = tl.fma(-truncated, y.to(tl.float32), x.to(tl.float32))
-    correction = tl.where(x < 0, -tl.abs(y.to(tl.float32)), tl.abs(y.to(tl.float32)))
-    remainder = tl.where((remainder != 0.0) & ((remainder < 0.0) != (x < 0)), remainder + correction, remainder)
-    finite_x = tl.abs(x) != float('inf')
-    return tl.where((x == 0) | ((tl.abs(y) == float('inf')) & finite_x), x, remainder).to(x.dtype)
-"""
-
 _NT_COPYSIGN = """
 @triton.jit
 def _nt_copysign(x, y):
-    magnitude = tl.where(x == 0, 0.0, tl.where(x < 0, -x, x))
-    negative = (y < 0.0) | ((y == 0.0) & ((1.0 / y) < 0.0))
-    return tl.where(negative, -magnitude, magnitude)
+    dtype = (x + y).dtype
+    value = tl.where(tl.full((), True, tl.int1), x, tl.full((), 0, dtype)).to(dtype)
+    sign_source = tl.where(tl.full((), True, tl.int1), y, tl.full((), 0, dtype)).to(dtype)
+    if dtype == tl.float64:
+        bits = value.to(tl.uint64, bitcast=True) & 0x7fffffffffffffff
+        sign = sign_source.to(tl.uint64, bitcast=True) & 0x8000000000000000
+        return (bits | sign).to(tl.float64, bitcast=True)
+    elif dtype == tl.float32:
+        bits = value.to(tl.uint32, bitcast=True) & 0x7fffffff
+        sign = sign_source.to(tl.uint32, bitcast=True) & 0x80000000
+        return (bits | sign).to(tl.float32, bitcast=True)
+    elif dtype == tl.bfloat16:
+        bits = value.to(tl.uint16, bitcast=True) & 0x7fff
+        sign = sign_source.to(tl.uint16, bitcast=True) & 0x8000
+        return (bits | sign).to(tl.bfloat16, bitcast=True)
+    else:
+        bits = value.to(tl.uint16, bitcast=True) & 0x7fff
+        sign = sign_source.to(tl.uint16, bitcast=True) & 0x8000
+        return (bits | sign).to(tl.float16, bitcast=True)
+"""
+
+_NT_WHERE_LIKE = """
+@triton.jit
+def _nt_where_like(condition, value, other):
+    return tl.where(condition, value, tl.full((), other, value.dtype))
 """
 
 _NT_NEARBYINT = """
 @triton.jit
 def _nt_nearbyint(x):
-    value = x.to(tl.float32)
+    if x.dtype == tl.float64:
+        value = x
+    else:
+        value = x.to(tl.float32)
     floor_value = tl.floor(value)
     fraction = value - floor_value
     odd = (floor_value - 2.0 * tl.floor(floor_value * 0.5)) != 0.0
@@ -1031,8 +1088,12 @@ def _nt_erf(x):
     magnitude = tl.abs(value)
     t = 1.0 / (1.0 + 0.3275911 * magnitude)
     polynomial = (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t
-    result = 1.0 - polynomial * tl.exp(-magnitude * magnitude)
-    return tl.where(value < 0.0, -result, result).to(x.dtype)
+    approximation = 1.0 - polynomial * tl.exp(-magnitude * magnitude)
+    square = magnitude * magnitude
+    series = magnitude * (1.1283791670955126 * (1.0 + square * (-1.0 / 3.0 + square * (1.0 / 10.0 + square * (-1.0 / 42.0 + square / 216.0)))))
+    result = tl.where(magnitude < 0.5, series, approximation)
+    negative = (value.to(tl.uint32, bitcast=True) & 0x80000000) != 0
+    return tl.where(negative, -result, result).to(x.dtype)
 """
 
 

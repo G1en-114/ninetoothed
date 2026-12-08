@@ -526,7 +526,6 @@ def create_default_platform_registry() -> PlatformRegistry:
                 "triton_rewrite_2d_coordinates": False,
                 "triton_libdevice_fallbacks": (
                     "copysign",
-                    "fmod",
                     "isnan",
                     "isinf",
                     "nearbyint",
@@ -566,7 +565,6 @@ def create_default_platform_registry() -> PlatformRegistry:
                 "triton_rewrite_2d_coordinates": False,
                 "triton_libdevice_fallbacks": (
                     "copysign",
-                    "fmod",
                     "isnan",
                     "isinf",
                     "nearbyint",
@@ -606,7 +604,6 @@ def create_default_platform_registry() -> PlatformRegistry:
                 "triton_rewrite_2d_coordinates": False,
                 "triton_libdevice_fallbacks": (
                     "copysign",
-                    "fmod",
                     "isnan",
                     "isinf",
                     "nearbyint",
