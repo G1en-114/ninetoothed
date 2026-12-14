@@ -99,19 +99,20 @@ def test_helpers_are_emitted_only_when_used(application, helper):
         assert f"def {other}(" not in source
 
 
-def test_fmod_is_not_an_ascend_fallback():
+def test_fmod_fallback_is_scoped_to_ascend_fp32():
     for platform in ("ascend-910b3", "ascend-910b4"):
         context = resolve_target_context("triton", platform=platform)
-        assert "fmod" not in context.platform.metadata["triton_libdevice_fallbacks"]
+        assert "fmod" in context.platform.metadata["triton_libdevice_fallbacks"]
 
     source, _ = _compile(_fmod, 3)
-    assert "_nt_fmod" not in source
+    assert "_nt_fmod" in source
+    assert "if dtype != tl.float32:" in source
     assert "libdevice.fmod" in source
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
-def test_fmod_without_fallback_handles_large_quotients_and_exact_multiples(dtype):
+def test_fmod_handles_large_quotients_and_exact_multiples(dtype):
     _, launch = _compile(_fmod, 3)
     values = torch.tensor(
         [1e10, -(2**40 + 3), -25.671875, 0.0] * 8,
@@ -126,6 +127,32 @@ def test_fmod_without_fallback_handles_large_quotients_and_exact_multiples(dtype
     expected = torch.fmod(values, divisors)
     torch.testing.assert_close(output, expected, atol=0, rtol=0, equal_nan=True)
     assert torch.equal(torch.signbit(output[2::4]), torch.signbit(expected[2::4]))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+def test_fmod_matches_scalar_reference_across_fp32_exponents():
+    _, launch = _compile(_fmod, 3)
+    generator = torch.Generator().manual_seed(1213)
+    x, y = torch.randint(
+        -(2**31), 2**31, (2, 4096), dtype=torch.int32, generator=generator
+    ).view(torch.float32)
+    x[:10] = torch.tensor(
+        [0.0, -0.0, 1e-45, 1e-44, 7e-38, 1e30, -4.0, 1.0, float("inf"), float("nan")]
+    )
+    y[:10] = torch.tensor([1.0, 1.0, 1e-45, 3e-45, 4e-45, 1e-10, 2.0, 0.0, 2.0, 5.0])
+    expected = torch.tensor(
+        [
+            math.fmod(a, b) if math.isfinite(a) and b != 0 else float("nan")
+            for a, b in zip(x.tolist(), y.tolist())
+        ],
+        dtype=torch.float32,
+    )
+    output = torch.empty_like(x, device="cuda")
+    _launch(launch, x.cuda(), y.cuda(), output)
+    actual = output.cpu()
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0, equal_nan=True)
+    zeros = expected == 0
+    assert torch.equal(actual[zeros].signbit(), expected[zeros].signbit())
 
 
 def test_canonical_cdiv_preserves_zero_and_positive_extents():
@@ -444,3 +471,75 @@ def test_canonical_masks_hoist_1d_broadcast_load_and_match_torch_on_cuda(monkeyp
     out = torch.empty((37, 53), device="cuda", dtype=torch.float16)
     kernel(a, b, bias, out)
     torch.testing.assert_close(out, a @ b + bias, atol=0.05, rtol=0.05)
+
+
+def _tile_rows(x, out):
+    return x.tile((1, -1)), out.tile((1, -1))
+
+
+def _guarded_exp(x, out):
+    peak = ntl.max(x, axis=1)
+    guarded = ntl.where(
+        peak[:, None] == float("-inf"), float("-inf"), x - peak[:, None]
+    )
+    numerator = ntl.exp(guarded)
+    denominator = ntl.sum(numerator, axis=1)[:, None]
+    out = numerator / ntl.where(denominator == 0.0, 1.0, denominator)  # noqa: F841
+
+
+def _guard_source(profile):
+    return DEFAULT_COMPILER.compile(
+        CompileRequest(
+            arrangement=_tile_rows,
+            application=_guarded_exp,
+            tensors=(Tensor(2, other=float("-inf")), Tensor(2)),
+            backend="triton",
+            platform=profile,
+            kernel_name="row_guard",
+            max_num_configs=1,
+        )
+    ).artifact.primary_source
+
+
+def test_scalar_fill_branch_scoped_to_ascend():
+    assert "_nt_select_neg_inf" not in _guard_source("generic")
+    source = _guard_source("ascend-910b4")
+    assert "def _nt_select_neg_inf(" in source
+    assert source.count("_nt_select_neg_inf(") >= 3
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+def test_scalar_fill_branch_preserves_masked_rows(tmp_path):
+    path = tmp_path / "row_guard.py"
+    path.write_text(_guard_source("ascend-910b4"))
+    spec = importlib.util.spec_from_file_location("row_guard", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    x = torch.randn((129, 31), device="cuda")
+    x[::5] = -math.inf
+    x[1::5, ::3] = -math.inf
+    x[2, 2] = math.nan
+    x[3, 1] = math.inf
+    out = torch.empty_like(x)
+    module.launch_row_guard(x, out, *x.shape, *x.stride(), *out.shape, *out.stride())
+    expected = torch.softmax(x, dim=1)
+    expected[::5] = 0
+    torch.testing.assert_close(out, expected, equal_nan=True)
+    assert out[::5].count_nonzero() == 0
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_fmod_promotes_mixed_width_inputs_before_bitcast(dtype):
+    _, launch = _compile(_fmod, 3)
+    x = torch.tensor([-15.5, 1.125, 2.25, -8.75] * 8, device="cuda", dtype=dtype)
+    y = torch.tensor(
+        [2.125, -0.375, 1.5, 0.125] * 8, device="cuda", dtype=torch.float32
+    )
+
+    for a, b in ((x, y), (y, x)):
+        out = torch.empty_like(y)
+        _launch(launch, a, b, out)
+        torch.testing.assert_close(
+            out, torch.fmod(a.float(), b.float()), atol=0, rtol=0
+        )

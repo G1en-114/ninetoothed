@@ -139,7 +139,38 @@ def _ensure_c_compiler() -> None:
             return
 
 
-def _materialize(compilation):
+def _with_ub_fallback(launch, make_fallback):
+    """Retry only pre-launch UB allocation failures, once per JIT handle."""
+    fallback = None
+    lock = threading.Lock()
+
+    def invoke(*args, **kwargs):
+        nonlocal fallback
+
+        if fallback is not None:
+            return fallback(*args, **kwargs)
+
+        try:
+            return launch(*args, **kwargs)
+        except Exception as exc:
+            # MLIRCompilationError is specific to the Ascend Triton fork.
+            # Never replay a device execution error or a general MLIR failure.
+            if type(exc).__name__ != "MLIRCompilationError":
+                raise
+
+            if "error: ub overflow," not in str(exc):
+                raise
+
+            with lock:
+                if fallback is None:
+                    fallback = make_fallback()
+
+            return fallback(*args, **kwargs)
+
+    return invoke
+
+
+def _materialize(compilation, *, retry_ub=False):
     from ninetoothed.compiler.runtime import (
         Handle,
         _runtime_wrapper,
@@ -160,6 +191,10 @@ def _materialize(compilation):
     os.environ.setdefault("TRITON_CACHE_DIR", str(TRITON_CACHE_DIR))
     module = import_python_module(source)
     launch = getattr(module, artifact.entrypoint)
+
+    if retry_ub:
+        launch = functools.partial(launch, _ninetoothed_retry_ub=True)
+
     kernel = getattr(module, f"{artifact.kernel_name}_kernel", None)
     candidates = tuple(compilation.launch_plan.tuning_candidates)
     validate_bindings = _runtime_binding_validator(compilation)
@@ -200,6 +235,15 @@ def _materialize(compilation):
                 validate_bindings=validate_bindings,
             ),
             abi=compilation.launch_abi,
+        )
+
+    if (
+        not retry_ub
+        and tuner is None
+        and getattr(launch, "_ninetoothed_retry_ub", False)
+    ):
+        wrapped = _with_ub_fallback(
+            wrapped, lambda: _materialize(compilation, retry_ub=True)
         )
 
     handle = Handle(compilation, kernel, wrapped, source)

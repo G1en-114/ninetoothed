@@ -556,6 +556,8 @@ def create_default_platform_registry() -> PlatformRegistry:
             constraints={"compiler_options": {"triton": {"max_num_configs": 1}}},
             metadata={
                 "triton_block_size": 2048,
+                "triton_ub_fallback_block_size": 1024,
+                "triton_branch_negative_infinity": True,
                 "triton_grid_limit": 65535,
                 "triton_persistent_programs": 80,
                 "triton_group_size_m": 1,
@@ -565,6 +567,7 @@ def create_default_platform_registry() -> PlatformRegistry:
                 "triton_rewrite_2d_coordinates": False,
                 "triton_libdevice_fallbacks": (
                     "copysign",
+                    "fmod",
                     "isnan",
                     "isinf",
                     "nearbyint",
@@ -595,6 +598,8 @@ def create_default_platform_registry() -> PlatformRegistry:
             constraints={"compiler_options": {"triton": {"max_num_configs": 1}}},
             metadata={
                 "triton_block_size": 2048,
+                "triton_ub_fallback_block_size": 1024,
+                "triton_branch_negative_infinity": True,
                 "triton_grid_limit": 65535,
                 "triton_persistent_programs": 80,
                 "triton_group_size_m": 1,
@@ -604,6 +609,7 @@ def create_default_platform_registry() -> PlatformRegistry:
                 "triton_rewrite_2d_coordinates": False,
                 "triton_libdevice_fallbacks": (
                     "copysign",
+                    "fmod",
                     "isnan",
                     "isinf",
                     "nearbyint",

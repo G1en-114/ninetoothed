@@ -82,7 +82,11 @@ def _target_metadata(kernel: Kernel) -> dict[str, Any]:
 
 
 def _canonicalize_ceil_divisions(
-    source: str, *, host: bool = False, positive_tiles=frozenset()
+    source: str,
+    *,
+    host: bool = False,
+    positive_tiles=frozenset(),
+    constexpr_extents=frozenset(),
 ) -> str:
     """Use cdiv for the frontend's positive tile count formula."""
 
@@ -148,6 +152,12 @@ def _canonicalize_ceil_divisions(
             continue
 
         extent, divisor = pair
+        # Keep static dimensions as compile-time integer expressions. Ascend
+        # Triton can mix a JIT cdiv result with constexpr-only shape arithmetic.
+
+        if not host and extent.id in constexpr_extents:
+            continue
+
         start = offsets[node.lineno - 1] + node.col_offset
         end = offsets[node.end_lineno - 1] + node.end_col_offset
         namespace = "triton" if host else "tl"
@@ -906,6 +916,28 @@ class TritonTarget(EmitterTarget):
                 f"_ninetoothed_num_stages={num_stages}",
             )
         )
+        launch_metadata = ""
+        fallback = target_metadata.get("triton_ub_fallback_block_size")
+
+        if (
+            fallback is not None
+            and not has_explicit_program_grid
+            and "NINETOOTHED_TRITON_BLOCK_SIZE" not in os.environ
+            and fallback < block_size
+        ):
+            if fallback < 1 or fallback & (fallback - 1):
+                raise ValueError(
+                    "Triton fallback block size must be a positive power of two."
+                )
+
+            # Only flat launches can resize BLOCK without changing the tile
+            # contract. Recompute the grid from the selected size on retry.
+            launch_params += ", _ninetoothed_retry_ub=False"
+            block = f"{block} if not _ninetoothed_retry_ub else {fallback}"
+            launch_metadata = (
+                f"launch_{kernel.kernel_name}._ninetoothed_retry_ub = True\n"
+            )
+
         launch_grid = f"({context.grid_total},)"
         launch_guard = ""
 
@@ -997,6 +1029,8 @@ from triton.language.extra import libdevice
 {_NT_WHERE_LIKE if "_nt_where_like(" in body else ""}
 {_EXP_INPUT if "_nt_exp_input(" in body else ""}
 {_VECTOR_ELEMENT if "_nt_vector_element(" in body else ""}
+{_NT_SELECT_NEG_INF if "_nt_select_neg_inf(" in body else ""}
+{_NT_FMOD if "_nt_fmod(" in body else ""}
 {_NT_COPYSIGN if "_nt_copysign(" in body else ""}
 {_NT_NEARBYINT if "_nt_nearbyint(" in body else ""}
 {_NT_ERF if "_nt_erf(" in body else ""}
@@ -1018,7 +1052,7 @@ def launch_{kernel.kernel_name}({launch_params}):
         num_stages=_ninetoothed_num_stages,
     )
     return {result}
-'''
+{launch_metadata}'''
 
         if target_metadata.get("triton_canonical_cdiv", False):
             kernel_source, launch_source = source.split(
@@ -1026,7 +1060,9 @@ def launch_{kernel.kernel_name}({launch_params}):
             )
 
             return _canonicalize_ceil_divisions(
-                kernel_source, positive_tiles=positive_tiles
+                kernel_source,
+                positive_tiles=positive_tiles,
+                constexpr_extents=set(context.shape_params) - runtime_params,
             ) + (
                 _canonicalize_ceil_divisions(
                     f"def launch_{kernel.kernel_name}" + launch_source,
@@ -1036,6 +1072,65 @@ def launch_{kernel.kernel_name}({launch_params}):
             )
         return source
 
+
+_NT_SELECT_NEG_INF = """
+@triton.jit
+def _nt_select_neg_inf(condition, value):
+    if len(condition.shape) == 0:
+        if value.dtype.is_floating():
+            if condition:
+                result = tl.full(value.shape, -float('inf'), value.dtype)
+            else:
+                result = value
+            return result
+    return tl.where(condition, -float('inf'), value)
+"""
+
+_NT_FMOD = """
+@triton.jit
+def _nt_normalize_mantissa(mantissa, exponent):
+    # Shift the leading one to bit 23, including for subnormal operands.
+    for i in tl.static_range(5):
+        shift = 16 >> i
+        small = mantissa < (1 << (24 - shift))
+        mantissa = tl.where(small, mantissa << shift, mantissa)
+        exponent = tl.where(small, exponent - shift, exponent)
+    return mantissa, exponent
+
+
+@triton.jit
+def _nt_fmod(x, y):
+    dtype = (x + y).dtype
+    if dtype != tl.float32:
+        return libdevice.fmod(x, y)
+    else:
+        # Materialize constexpr operands and broadcast both to the result shape.
+        mask = tl.full((x + y).shape, True, tl.int1)
+        xb = tl.where(mask, x, 0.0).to(dtype).to(tl.int32, bitcast=True)
+        yb = tl.where(mask, y, 0.0).to(dtype).to(tl.int32, bitcast=True)
+        ax = xb & 0x7fffffff
+        ay = yb & 0x7fffffff
+        ex = ax >> 23
+        ey = ay >> 23
+        mx = (ax & 0x7fffff) | tl.where(ex > 0, 0x800000, 0)
+        my = (ay & 0x7fffff) | tl.where(ey > 0, 0x800000, 0)
+        my, ey = _nt_normalize_mantissa(my, tl.maximum(ey, 1))
+        # Binary long division. Before each subtraction mx < 2*my. The
+        # intermediate fits in 25 bits even across the full exponent range.
+        invalid = (ax >= 0x7f800000) | (ay > 0x7f800000) | (ay == 0)
+        gap = tl.where((ax >= ay) & ~invalid, tl.maximum(ex, 1) - ey, 0)
+        for i in range(tl.max(gap)):
+            reduced = tl.where(mx >= my, mx - my, mx)
+            mx = tl.where(i < gap, reduced << 1, mx)
+        r = tl.where(mx >= my, mx - my, mx)
+        m, e = _nt_normalize_mantissa(r, ey)
+        normal = (m & 0x7fffff) | (tl.maximum(e, 0) << 23)
+        subnormal = m >> tl.minimum(31, tl.maximum(0, 1 - e))
+        bits = tl.where(e > 0, normal, subnormal)
+        bits = tl.where(r == 0, 0, bits)
+        bits = tl.where(ax < ay, ax, bits) | (xb ^ ax)
+        return tl.where(invalid, 0x7fc00000, bits).to(tl.float32, bitcast=True)
+"""
 
 _NT_COPYSIGN = """
 @triton.jit

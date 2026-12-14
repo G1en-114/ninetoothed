@@ -1700,7 +1700,7 @@ def _operation_expr(op: ssa.Operation, ctx: _EmitContext) -> str:
         args = tuple(_emit_value(operand, ctx) for operand in op.operands)
         args = (_materialize_bool_expr(args[0], ctx) or args[0], args[1], args[2])
 
-        return target.check_numeric_result(op, target.where(*args), ctx)
+        return target.check_numeric_result(op, _select_expr(op, args, ctx), ctx)
 
     if opcode.startswith(("arith.", "cmp.", "math.", "call.")):
         if opcode.split(".", 1)[1] in _BINARY:
@@ -2080,7 +2080,7 @@ def _emit_element(name: str, coords: tuple[str, ...], ctx: _EmitContext) -> str:
 
         args[0] = _materialize_bool_expr(args[0], ctx) or args[0]
 
-        return ctx.target.check_numeric_result(op, ctx.target.where(*args), ctx)
+        return ctx.target.check_numeric_result(op, _select_expr(op, args, ctx), ctx)
 
     if op.opcode.startswith(("arith.", "cmp.", "math.", "call.")):
         name = op.opcode.split(".", 1)[1]
@@ -2376,6 +2376,31 @@ def _loop_bound_vector_element(
     return ctx.target.vector_element(bound, index)
 
 
+def _select_expr(op, args, ctx):
+    # Keep the selection itself intact. A scalar predicate broadcast to a
+    # vector can fault on Ascend when the selected fill is negative infinity.
+    if ctx.vector_program and ctx.target.backend.value == "triton":
+        metadata = (
+            ctx.kernel.compiler_options.get("target", {})
+            .get("profile", {})
+            .get("metadata", {})
+        )
+        fill = ctx.operations.get(op.operands[1])
+
+        if (
+            metadata.get("triton_branch_negative_infinity", False)
+            and fill is not None
+            and fill.opcode == "arith.constant"
+            and fill.attrs.get("value") == "-inf"
+            and ctx.value_types[op.operands[0]].kind == "tensor"
+            and all(str(dim) == "1" for dim in ctx.value_types[op.operands[0]].shape)
+            and ctx.value_types[op.operands[2]].kind == "tensor"
+        ):
+            return f"_nt_select_neg_inf({args[0]}, {args[2]})"
+
+    return ctx.target.where(*args)
+
+
 def _render_scalar_expr(
     op: ssa.Operation, args: tuple[str, ...], ctx: _EmitContext
 ) -> str:
@@ -2391,7 +2416,7 @@ def _render_unchecked_scalar_expr(
     target = ctx.target
 
     if opcode == "select.where":
-        return target.where(*args)
+        return _select_expr(op, args, ctx)
 
     name = opcode.split(".", 1)[1]
 
@@ -2412,7 +2437,7 @@ def _render_unchecked_scalar_expr(
             if (
                 name.startswith("libdevice.")
                 and name[10:] in fallbacks
-                and name[10:] in {"copysign", "isnan", "isinf", "nearbyint"}
+                and name[10:] in {"copysign", "fmod", "isnan", "isinf", "nearbyint"}
             ):
                 function = name[10:]
 
