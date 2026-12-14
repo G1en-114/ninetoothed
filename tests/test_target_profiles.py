@@ -860,3 +860,32 @@ def test_ascend_and_moore_threads_profile_constraints():
     mtt = registry.get("moore-threads-mtt-s5000")
     assert mtt is not None
     assert mtt.constraints == {"compiler_options": {"triton": {"max_num_configs": 1}}}
+
+
+def test_mtt_s4000_triton_lowering():
+    platform = "moore-threads-mtt-s4000"
+    target = resolve_target_context("triton", platform=platform)
+    assert target.platform.compute_arch == "musa-22"
+    assert target.device_types == ("musa",)
+    target.validate_capabilities(("reduction.min",))
+    target.validate_materialization("jit")
+
+    def arrange(x, out):
+        return x.tile((32,)), out.tile((32,))
+
+    def apply(x, out):
+        out = ntl.libdevice.nearbyint(x)  # noqa: F841
+
+    compilation = DEFAULT_COMPILER.compile(
+        CompileRequest(
+            arrangement=arrange,
+            application=apply,
+            tensors=(Tensor(1), Tensor(1)),
+            backend="triton",
+            platform=platform,
+            kernel_name="musa_round_probe",
+        )
+    )
+    source = compilation.artifact.primary_source
+    assert "_nt_nearbyint(" in source
+    assert "libdevice.nearbyint(" not in source

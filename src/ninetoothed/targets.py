@@ -686,6 +686,16 @@ def create_default_platform_registry() -> PlatformRegistry:
             backend_modes={},
         ),
         PlatformProfile(
+            name="moore-threads-mtt-s4000",
+            accelerator_vendor="moore-threads",
+            accelerator_name="mtt-s4000",
+            compute_arch="musa-22",
+            metadata={"triton_libdevice_fallbacks": ("nearbyint",)},
+            device_types=("musa",),
+            backend_modes=_backend_modes((Target.TRITON,), modes=("jit",)),
+            constraints={"compiler_options": {"triton": {"max_num_configs": 1}}},
+        ),
+        PlatformProfile(
             name="moore-threads-mtt-s5000",
             accelerator_vendor="moore-threads",
             accelerator_name="mtt-s5000",
