@@ -8,6 +8,7 @@ dtypes and memory aliasing, and must not keep call tensors alive.
 
 import gc
 import weakref
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -15,6 +16,7 @@ import torch
 import ninetoothed
 import ninetoothed.backends.materializers.triton as triton_materializer
 from ninetoothed import Tensor, block_size
+from ninetoothed.compiler.runtime import _structural_call_key
 from tests.utils import get_available_devices
 
 BLOCK_SIZE = block_size()
@@ -182,3 +184,48 @@ def test_launch_does_not_retain_call_tensors(device):
         assert all(reference() is None for reference in references)
     finally:
         gc.enable()
+
+
+def test_dense_key_matches_general_alias_and_stride_checks():
+    storage = torch.arange(128, dtype=torch.float32)
+    adjacent = storage[:32], storage[32:64], storage[64:96]
+    left = storage[:32]
+    overlapping = left, storage[1:33], storage[32:64]
+
+    for args in (
+        adjacent,
+        overlapping,
+        (left, left, left),
+        (storage[::4], storage[1::4], left),
+        (storage[:0], storage[:0], storage[1:1]),
+        (left[0], left[0], left[:1].expand(32)),
+        (left, left.view(1, -1), left.view(torch.int32)),
+        (left, torch.nn.Parameter(left), storage[32:64]),
+    ):
+        assert _cache_key(*args, dense=True) == _cache_key(*args, dense=False)
+
+    assert _cache_key(*adjacent) != _cache_key(*overlapping)
+    assert _cache_key(*overlapping) != _cache_key(left, left, storage[32:64])
+
+
+def _cache_key(*args, dense=True, scalars=frozenset(), **kwargs):
+    abi = SimpleNamespace(public_args=("x", "y", "out"))
+
+    return _structural_call_key(
+        abi,
+        scalars,
+        args,
+        kwargs,
+        torch.Tensor if dense else None,
+        ((0, 1), (0, 2), (1, 2)) if dense else None,
+    )
+
+
+def test_dense_key_handles_literals_keywords_and_scalar_tensor_bindings():
+    x, y = torch.randn(11), torch.randn(11)
+    out = torch.empty_like(x)
+    assert _cache_key(x, y, out=out) == _cache_key(x, y, out=out, dense=False)
+    assert _cache_key(x, 7, x) == _cache_key(x, 7, x, dense=False)
+    assert _cache_key(x, 7, x) != _cache_key(x, 8, x)
+    assert _cache_key(x, y, out=out, scalars={"y"}) is None
+    assert _cache_key(x, y, out=out, scalars={"out"}) is None

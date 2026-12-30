@@ -68,7 +68,9 @@ class ReductionDomain:
         }
 
 
-def analyze_reductions(program: ssa.Program, tensors=()) -> Mapping[str, Any]:
+def analyze_reductions(
+    program: ssa.Program, tensors=(), *, merge_program_constraints=False
+) -> Mapping[str, Any]:
     """Return reduction domains and a conservative shared schedule contract."""
     value_types = _value_types(program)
     scoped_operations = tuple(_walk_program(program))
@@ -132,7 +134,11 @@ def analyze_reductions(program: ssa.Program, tensors=()) -> Mapping[str, Any]:
         if rejection is not None:
             rejections.append({"result": domain.result, "reason": rejection})
 
-    schedule = _schedule_contract(tuple(domains), tuple(rejections))
+    schedule = _schedule_contract(
+        tuple(domains),
+        tuple(rejections),
+        merge_program_constraints=merge_program_constraints,
+    )
 
     if schedule["mode"] == "row-vector":
         schedule["requires_reduction_domain_mask"] = uniform_domain
@@ -768,7 +774,7 @@ def _supported_consumer(opcode):
     )
 
 
-def _schedule_contract(domains, rejections):
+def _schedule_contract(domains, rejections, *, merge_program_constraints=False):
     if not domains:
         return {"mode": "none"}
 
@@ -802,6 +808,10 @@ def _schedule_contract(domains, rejections):
             "emittable": emittable,
         }
 
+    # A reduction may read a subset of the operands of another reduction.
+    # A launch validator can enforce both sets of equalities for the same
+    # iteration and store domains. Never drop a constraint on a later input.
+    merge = merge_program_constraints and emittable
     keys = {
         (
             domain.scope,
@@ -809,7 +819,7 @@ def _schedule_contract(domains, rejections):
             domain.axis,
             domain.result_shape,
             domain.program_shapes,
-            domain.program_constraints,
+            () if merge else domain.program_constraints,
         )
         for domain in live_domains
     }
@@ -832,7 +842,9 @@ def _schedule_contract(domains, rejections):
         "parallel_axes": domain.parallel_axes,
         "parallel_shape": domain.parallel_shape,
         "program_shape": domain.program_shapes[0],
-        "program_constraints": domain.program_constraints,
+        "program_constraints": tuple(
+            sorted({pair for item in live_domains for pair in item.program_constraints})
+        ),
         "reductions": tuple(item.result for item in live_domains),
     }
 

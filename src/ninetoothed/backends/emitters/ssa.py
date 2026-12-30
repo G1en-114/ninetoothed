@@ -1449,9 +1449,26 @@ def _emit_value(name: str, ctx: _EmitContext) -> str:
             operator = op.opcode[len("reduce.") :]
             operand = _emit_value(op.operands[0], ctx)
             padding = _padded_width_mask(op.operands[0], ctx)
+            schedule = ctx.program.metadata.get("schedule", {})
+            block = schedule.get("block_reductions", {})
+            masks = [padding] if padding is not None else []
 
-            if padding is not None:
-                # Padded columns alias the next row; drop them from the result.
+            if (
+                schedule.get("row_group", {}).get("enabled")
+                or block.get("static_parallel_block")
+                or block.get("indexed_loads")
+            ):
+                operand_axes = _value_axes(op.operands[0], ctx)
+                mask = _reduction_input_mask(
+                    op.operands[0], _current_coords(operand_axes, ctx), ctx
+                )
+
+                if mask is not None:
+                    masks.append(mask)
+
+            if masks:
+                # A padded column or an invalid source coordinate must contribute
+                # the reduction identity, even when the load has a different fill.
                 if op.results[0].type.dtype is None:
                     identity = ctx.target.reduction_identity(
                         f"({operand}).dtype", operator, "()"
@@ -1461,31 +1478,8 @@ def _emit_value(name: str, ctx: _EmitContext) -> str:
                         operator, op.results[0].type, ctx.target
                     )
 
-                operand = ctx.target.where(padding, operand, identity)
-
-            if (
-                ctx.kernel.ssa.metadata.get("schedule", {})
-                .get("row_group", {})
-                .get("enabled", False)
-            ):
-                operand_axes = _value_axes(op.operands[0], ctx)
-                mask = _reduction_input_mask(
-                    op.operands[0], _current_coords(operand_axes, ctx), ctx
-                )
-
-                if mask is not None:
-                    if op.results[0].type.dtype is None:
-                        # Resolve the identity from the operand at JIT time so
-                        # integer inputs are not promoted by a float literal.
-                        identity = ctx.target.reduction_identity(
-                            f"({operand}).dtype", operator, "()"
-                        )
-                    else:
-                        identity = _reduction_identity(
-                            operator, op.results[0].type, ctx.target
-                        )
-
-                    operand = ctx.target.where(mask, operand, identity)
+                condition = " & ".join(f"({term})" for term in masks)
+                operand = ctx.target.where(condition, operand, identity)
 
             axis = int(op.attrs.get("axis", 0) or 0)
             expr = ctx.target.vector_reduce(operator, operand, axis)
@@ -1810,7 +1804,7 @@ def _emit_linalg_dot(
         rhs_value = _emit_element(rhs, ctx.target.block_coords(rhs_axes), ctx)
         args = ctx.target.coerce_dot_args(op, (lhs_value, rhs_value), ctx)
 
-        return ctx.target.call("block_dot", args)
+        return ctx.target.render_block_dot(op, args)
 
     if not lhs_axes or not rhs_axes:
         return ctx.target.call(

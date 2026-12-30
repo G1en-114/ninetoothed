@@ -76,6 +76,12 @@ def reduction_inputs_share_domain(
             if layout is None and not attrs:
                 return frozenset({(tuple(map(str, tensor.shape)), "True")})
 
+            allowed_ops = (
+                {"tile", "expand", "unsqueeze", "squeeze", "flatten", "permute"}
+                if allow_padded_other
+                else {"tile", "expand", "unsqueeze", "squeeze"}
+            )
+
             if (
                 layout is None
                 or len(layout.levels) != 1
@@ -83,18 +89,21 @@ def reduction_inputs_share_domain(
                 or tensor.jagged_dim is not None
                 or attrs.get("custom_tiling", True)
                 or attrs.get("layout_operations") is None
-                or set(attrs["layout_operations"])
-                - {"tile", "expand", "unsqueeze", "squeeze"}
+                or set(attrs["layout_operations"]) - allowed_ops
             ):
                 return None
+
+            app_shape = tuple(
+                rename(name, dim.render()) for dim in layout.application_shape
+            )
+
+            if allow_padded_other and "flatten" in attrs["layout_operations"]:
+                return frozenset({(app_shape, "<flattened>")})
 
             return frozenset(
                 {
                     (
-                        tuple(
-                            rename(name, dim.render())
-                            for dim in layout.application_shape
-                        ),
+                        app_shape,
                         rename(name, layout.value_accesses[0].predicate.render()),
                     )
                 }
@@ -113,7 +122,9 @@ def reduction_inputs_share_domain(
                 )
             return None if name.startswith("%") else frozenset()
 
-        if op.opcode.startswith(("dtype.", "shape.", "reduce.")):
+        if op.opcode.startswith(("dtype.", "shape.", "reduce.")) or (
+            allow_padded_other and op.opcode == "index.offset"
+        ):
             return frozenset()
 
         dependencies = tuple(domains(operand) for operand in op.operands)

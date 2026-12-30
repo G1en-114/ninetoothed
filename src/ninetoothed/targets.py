@@ -700,11 +700,12 @@ def create_default_platform_registry() -> PlatformRegistry:
             accelerator_vendor="moore-threads",
             accelerator_name="mtt-s5000",
             compute_arch="musa-31",
+            metadata={
+                "triton_libdevice_fallbacks": ("nearbyint",),
+                "triton_reduce_min_via_max": True,
+            },
             device_types=("musa",),
             backend_modes=_backend_modes((Target.TRITON,), modes=("jit",)),
-            backend_unsupported_capabilities={
-                Target.TRITON.value: frozenset({"reduction.min"})
-            },
             constraints={"compiler_options": {"triton": {"max_num_configs": 1}}},
         ),
         PlatformProfile(
@@ -721,7 +722,7 @@ def create_default_platform_registry() -> PlatformRegistry:
                 "cuda": {
                     "arch": "native",
                     "wmma": False,
-                }
+                },
             },
         ),
         PlatformProfile(

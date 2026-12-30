@@ -121,6 +121,11 @@ class EmitterTarget(ABC):
 
         return args
 
+    def render_block_dot(self, operation, args):
+        del operation
+
+        return self.call("block_dot", args)
+
     def emit_dot_operand(self, name, coords, context):
         del name, coords, context
 

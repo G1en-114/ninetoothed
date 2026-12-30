@@ -226,10 +226,15 @@ def _with_parallel_block_reductions(program, context):
 
     schedule = dict(program.metadata.get("schedule", {}))
 
-    if (
-        schedule.get("granularity") != "parallel-reduction"
-        or schedule.get("block_reductions", {}).get("enabled")
-        or parallel_block_rows(schedule, context) is None
+    if schedule.get("granularity") != "parallel-reduction" or schedule.get(
+        "block_reductions", {}
+    ).get("enabled"):
+        return program
+
+    from ninetoothed.backends.triton_reductions import is_static_parallel_block
+
+    if parallel_block_rows(schedule, context) is None and not is_static_parallel_block(
+        schedule, context
     ):
         return program
 

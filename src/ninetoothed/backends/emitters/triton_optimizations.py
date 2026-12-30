@@ -14,6 +14,8 @@ def optimize_body(
     reserved_names,
     rewrite_2d_coordinates=True,
     simplify_cse_temporaries=False,
+    scalar_index_names=frozenset(),
+    positive_sizes=frozenset(),
 ):
     """Simplify integer indices, then reuse arithmetic and reads in basic blocks."""
     for _ in range(4):
@@ -21,6 +23,8 @@ def optimize_body(
             index_names,
             positive_tiles,
             rewrite_2d_coordinates=rewrite_2d_coordinates,
+            scalar_index_names=scalar_index_names,
+            positive_sizes=positive_sizes,
         )
         simplifier.visit(ast.parse(body))
 
@@ -29,24 +33,16 @@ def optimize_body(
 
         body = _apply_edits(body, simplifier.edits)
 
-    body = _integer_cse(body, index_names, positive_tiles, reserved_names)
+    body, temporaries = _integer_cse(body, simplifier, reserved_names)
 
-    # CSE introduces scalar integer temporaries. Revisit index expressions so
-    # zero terms and identities exposed by those temporaries can disappear.
-    temporaries = {
-        target.id
-        for statement in ast.walk(ast.parse(body))
-        if isinstance(statement, ast.Assign)
-        for target in statement.targets
-        if isinstance(target, ast.Name) and target.id.startswith("_nt_div_")
-    }
-
-    if temporaries and simplify_cse_temporaries:
+    if simplify_cse_temporaries and temporaries:
         for _ in range(4):
             simplifier = _IndexSimplifier(
                 set(index_names) | temporaries,
                 positive_tiles,
                 rewrite_2d_coordinates=rewrite_2d_coordinates,
+                scalar_index_names=scalar_index_names,
+                positive_sizes=positive_sizes,
             )
             simplifier.scalar_temporaries = temporaries
             simplifier.visit(ast.parse(body))
@@ -56,6 +52,11 @@ def optimize_body(
 
             body = _apply_edits(body, simplifier.edits)
 
+    return cse_loads(body, reserved_names=reserved_names)
+
+
+def cse_loads(body, *, reserved_names):
+    """Deduplicate identical pure loads within straight-line basic blocks."""
     tree = ast.parse(body)
     groups = []
     _collect_loads(tree.body, groups)
@@ -160,6 +161,11 @@ def fuse_dot_accumulators(body: str) -> str:
                     and isinstance(first.value, ast.Call)
                     and _tl_intrinsic(first.value.func) == "dot"
                     and len(first.value.args) == 2
+                    and all(
+                        kw.arg == "input_precision"
+                        and isinstance(kw.value, ast.Constant)
+                        for kw in first.value.keywords
+                    )
                     and isinstance(second.value, ast.BinOp)
                     and isinstance(second.value.op, ast.Add)
                 ):
@@ -253,8 +259,12 @@ def fuse_dot_accumulators(body: str) -> str:
                 ):
                     continue
 
-                arguments = ", ".join(ast.unparse(arg) for arg in first.value.args)
-                edits.append(_edit(first.value, f"tl.dot({arguments}, {accumulator})"))
+                fused = ast.Call(
+                    func=first.value.func,
+                    args=[*first.value.args, ast.Name(id=accumulator, ctx=ast.Load())],
+                    keywords=first.value.keywords,
+                )
+                edits.append(_edit(first.value, ast.unparse(fused)))
                 edits.append(_edit(second.value, dot_name))
 
             visit(statement.body)
@@ -386,9 +396,19 @@ def _pure_axis_slice(node):
 
 
 class _IndexSimplifier(ast.NodeTransformer):
-    def __init__(self, index_names, positive_tiles, *, rewrite_2d_coordinates=True):
+    def __init__(
+        self,
+        index_names,
+        positive_tiles,
+        *,
+        rewrite_2d_coordinates=True,
+        scalar_index_names=frozenset(),
+        positive_sizes=frozenset(),
+    ):
         self.index_names = index_names
         self.positive_tiles = positive_tiles
+        self.scalar_index_names = frozenset(scalar_index_names)
+        self.positive_sizes = frozenset(positive_sizes)
         self.rewrite_2d_coordinates = rewrite_2d_coordinates
         self.loop_indices = set()
         self.scalar_temporaries = set()
@@ -414,7 +434,7 @@ class _IndexSimplifier(ast.NodeTransformer):
         return self.generic_visit(node)
 
     def _shape_atoms(self, node):
-        return _shape_atoms(node, self.positive_tiles)
+        return _shape_atoms(node, self.positive_tiles | self.scalar_index_names)
 
     def _is_scalar_index(self, node):
         if isinstance(node, ast.Constant):
@@ -423,7 +443,10 @@ class _IndexSimplifier(ast.NodeTransformer):
         if isinstance(node, ast.Name):
             return (
                 node.id
-                in self.positive_tiles | self.loop_indices | self.scalar_temporaries
+                in self.positive_tiles
+                | self.scalar_index_names
+                | self.loop_indices
+                | self.scalar_temporaries
             )
 
         if isinstance(node, ast.Call):
@@ -579,6 +602,11 @@ class _IndexSimplifier(ast.NodeTransformer):
             and all(self._index(arg) for arg in node.args)
         )
 
+    def _positive_divisor(self, node):
+        if self._positive_tile(node):
+            return True
+        return isinstance(node, ast.Name) and node.id in self.positive_sizes
+
     def _positive_tile(self, node):
         """Require a positive scalar divisor that cannot widen an integer index."""
         if isinstance(node, ast.Name):
@@ -695,9 +723,10 @@ class _IndexSimplifier(ast.NodeTransformer):
             if isinstance(part, ast.Constant) and type(part.value) is int
         )
         scalar_counts = {}
+        cancellable = self.positive_tiles | self.scalar_index_names
 
         for sign, part in terms:
-            if isinstance(part, ast.Name) and part.id in self.positive_tiles:
+            if isinstance(part, ast.Name) and part.id in cancellable:
                 scalar_counts[part.id] = scalar_counts.get(part.id, 0) + sign
 
         kept = []
@@ -904,6 +933,23 @@ class _IndexSimplifier(ast.NodeTransformer):
         ) == self._shape_atoms(node):
             return coordinate
 
+        if _binary(node, (ast.FloorDiv, ast.Mod)) and self._positive_tile(node.right):
+            stop = _arange_stop(node.left, self.positive_tiles)
+
+            if stop is not None and (
+                _same(stop, node.right)
+                or (
+                    isinstance(stop, ast.Constant)
+                    and isinstance(node.right, ast.Constant)
+                    and stop.value <= node.right.value
+                )
+            ):
+                if isinstance(node.op, ast.Mod):
+                    return node.left
+
+                # Keep the full lane shape even if the quotient is always zero.
+                return ast.BinOp(left=node.left, op=ast.Mult(), right=ast.Constant(0))
+
         for operator, identity in ((ast.Add, 0), (ast.Mult, 1), (ast.FloorDiv, 1)):
             if isinstance(node.op, operator):
                 if _integer(node.right, identity) and self._index(node.left):
@@ -935,9 +981,35 @@ class _IndexSimplifier(ast.NodeTransformer):
                 return ast.Constant(0)
 
         if (
+            _binary(node, ast.FloorDiv)
+            and self._positive_divisor(node.right)
+            and _binary(node.left, ast.Sub)
+            and _integer(node.left.right, 1)
+            and _same(node.left.left, node.right)
+        ):
+            return ast.Constant(0)
+
+        if (
+            _binary(node, (ast.FloorDiv, ast.Mod))
+            and _binary(node.left, ast.Mod)
+            and _same(node.left.right, node.right)
+            and self._positive_divisor(node.right)
+            and self._nonnegative_index(node.left.left)
+        ):
+            if isinstance(node.op, ast.Mod):
+                return node.left
+            return (
+                ast.Constant(0)
+                if self._is_scalar_index(node.left.left)
+                else ast.BinOp(
+                    left=node.left.left, op=ast.Mult(), right=ast.Constant(0)
+                )
+            )
+
+        if (
             _binary(node, (ast.FloorDiv, ast.Mod))
             and _integer(node.left, 0)
-            and self._positive_tile(node.right)
+            and self._positive_divisor(node.right)
         ):
             return ast.Constant(0)
         return node
@@ -972,10 +1044,10 @@ def _conjuncts(node):
         yield node
 
 
-def _integer_cse(body, index_names, positive_tiles, reserved_names):
+def _integer_cse(body, classifier, reserved_names):
     """Share pure integer arithmetic without moving it across writes or branches."""
     tree = ast.parse(body)
-    classifier = _IndexSimplifier(index_names, positive_tiles)
+    scalar_temporaries = set()
     groups = []
 
     def scan(statements):
@@ -1090,6 +1162,11 @@ def _integer_cse(body, index_names, positive_tiles, reserved_names):
                 left=expression.left, op=ast.FloorDiv(), right=expression.right
             )
 
+        # A shared division may be vector-valued. Only our own proven scalar
+        # temporaries can safely lose broadcast axes during simplification.
+        if classifier._is_scalar_index(expression):
+            scalar_temporaries.add(name)
+
         edits.append(
             (position, position, f"{name} = {ast.unparse(expression)}\n{indent}")
         )
@@ -1103,7 +1180,7 @@ def _integer_cse(body, index_names, positive_tiles, reserved_names):
             edits.append(_edit(node, replacement))
             occupied.append(node)
 
-    return _apply_edits(body, edits)
+    return _apply_edits(body, edits), scalar_temporaries
 
 
 def _inside(inner, outer):
@@ -1152,7 +1229,9 @@ _PURE_INTRINSICS = frozenset(
     }
 )
 
-_PURE_HELPERS = frozenset({"_nt_exp_input", "_nt_cast_like", "_nt_reduction_identity"})
+_PURE_HELPERS = frozenset(
+    {"_nt_exp_input", "_nt_cast_like", "_nt_reduction_identity", "_nt_reduce_min"}
+)
 _PURE_MATH = frozenset(
     {
         "abs",
@@ -1187,6 +1266,9 @@ def _pure_call(node):
     if isinstance(node, ast.Name):
         return node.id in _PURE_HELPERS
 
+    if isinstance(node, ast.Attribute) and node.attr == "to":
+        return True
+
     if _tl_intrinsic(node) in _PURE_INTRINSICS:
         return True
 
@@ -1205,14 +1287,10 @@ def _pure_call(node):
 
 
 def _is_plain_load(node):
-    return (
-        len(node.args) == 1
-        and all(keyword.arg in {"mask", "other"} for keyword in node.keywords)
-        and all(_pure_expression(arg, allow_load=False) for arg in node.args)
-        and all(
-            _pure_expression(keyword.value, allow_load=False)
-            for keyword in node.keywords
-        )
+    # The surrounding purity walk checks every address and mask, including
+    # nested loads. Any volatile load or unsupported call makes it a barrier.
+    return len(node.args) == 1 and all(
+        keyword.arg in {"mask", "other"} for keyword in node.keywords
     )
 
 
@@ -1263,6 +1341,26 @@ class _LoadGroup:
     uses: list[ast.Call] = field(default_factory=list)
 
 
+def _plain_store(statement):
+    """Accept only an isolated store with side-effect-free arguments."""
+    if not isinstance(statement, ast.Expr):
+        return False
+
+    call = statement.value
+
+    return (
+        isinstance(call, ast.Call)
+        and _tl_intrinsic(call.func) == "store"
+        and len(call.args) == 2
+        and all(keyword.arg == "mask" for keyword in call.keywords)
+        and all(_pure_expression(arg, allow_load=True) for arg in call.args)
+        and all(
+            _pure_expression(keyword.value, allow_load=True)
+            for keyword in call.keywords
+        )
+    )
+
+
 def _collect_loads(statements, groups):
     """Start fresh at every effect or control-flow boundary, irrespective of aliasing."""
     available = {}
@@ -1274,7 +1372,13 @@ def _collect_loads(statements, groups):
             _collect_loads(statement.orelse, groups)
             continue
 
-        if (
+        # A scatter may read its index in both the address and the bounds.
+        # Share reads inside that store only. Even a plain store is a barrier.
+        store = _plain_store(statement)
+
+        if store:
+            available.clear()
+        elif (
             not isinstance(statement, ast.Assign)
             or not all(isinstance(target, ast.Name) for target in statement.targets)
             or not _pure_expression(statement.value, allow_load=True)
@@ -1284,6 +1388,16 @@ def _collect_loads(statements, groups):
 
         for node in ast.walk(statement.value):
             if not isinstance(node, ast.Call) or _tl_intrinsic(node.func) != "load":
+                continue
+
+            # Extract leaf loads first. Editing an enclosing gather in the
+            # same pass would overlap and invalidate the source positions.
+            if any(
+                part is not node
+                and isinstance(part, ast.Call)
+                and _tl_intrinsic(part.func) == "load"
+                for part in ast.walk(node)
+            ):
                 continue
 
             key = ast.dump(node)
@@ -1296,6 +1410,10 @@ def _collect_loads(statements, groups):
                 groups.append(available[key])
 
             available[key].uses.append(node)
+
+        if store:
+            available.clear()
+            continue
 
         writes = {target.id for target in statement.targets}
         available = {
@@ -1311,16 +1429,27 @@ def canonicalize_masks_and_broadcast_loads(
     nonnegative_names,
     positive_tiles,
     outer_grid_bounds=(),
+    positive_sizes=frozenset(),
+    mask_bounds=(),
 ) -> str:
     """Drop proven-redundant mask clauses and hoist 1-D broadcast loads."""
     tree = ast.parse(body)
-    nonneg_base = set(nonnegative_names) | set(positive_tiles)
+    edits = []
+    nonneg_base = set(nonnegative_names) | set(positive_tiles) | set(positive_sizes)
     assigned_anywhere = {
         node.id
         for node in ast.walk(tree)
         if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del))
     }
     pos_tiles = frozenset(positive_tiles) - assigned_anywhere
+    pos_sizes_set = frozenset(positive_sizes) - assigned_anywhere
+    parsed_mask_bounds = tuple(
+        (
+            ast.parse(lhs, mode="eval").body,
+            ast.parse(rhs, mode="eval").body,
+        )
+        for lhs, rhs in mask_bounds
+    )
     outer_bounds = tuple(
         ast.parse(expr, mode="eval").body for expr in outer_grid_bounds
     )
@@ -1438,6 +1567,9 @@ def canonicalize_masks_and_broadcast_loads(
 
     def _is_pos_divisor(node, cdiv_defs):
         if _is_positive_tile(node):
+            return True
+
+        if isinstance(node, ast.Name) and node.id in pos_sizes_set:
             return True
         return _cdiv_pair(node, cdiv_defs) is not None
 
@@ -1625,27 +1757,155 @@ def canonicalize_masks_and_broadcast_loads(
             )
         return _same(outer_bounds[0], clause.comparators[0])
 
+    def _rewrite_bounded_div_mod(node, bounded_pairs, *, preserve_shape=True):
+        # Nested loads evaluate under their own masks. A bound from an
+        # enclosing gather or scatter does not constrain those addresses.
+        if not bounded_pairs or not _pure_expression(node, allow_load=False):
+            return node
+
+        scalar_names = (
+            pos_tiles | pos_sizes_set | nonneg_base - {"offsets", "index", "__nt_index"}
+        )
+        required = _shape_atoms(node, scalar_names) if preserve_shape else None
+
+        class BoundedRewriter(ast.NodeTransformer):
+            def visit_BinOp(self, part):
+                self.generic_visit(part)
+
+                if _binary(part, (ast.FloorDiv, ast.Mod)):
+                    for lhs, rhs in bounded_pairs:
+                        if _same(part.left, lhs) and _same(part.right, rhs):
+                            if isinstance(part.op, ast.Mod):
+                                return ast.parse(ast.unparse(lhs), mode="eval").body
+                            return ast.Constant(0)
+
+                if _binary(part, ast.Add):
+                    if _integer(part.left, 0):
+                        return part.right
+
+                    if _integer(part.right, 0):
+                        return part.left
+
+                if _binary(part, ast.Mult):
+                    if _integer(part.left, 0) or _integer(part.right, 0):
+                        return ast.Constant(0)
+                return part
+
+        candidate = BoundedRewriter().visit(
+            ast.fix_missing_locations(ast.parse(ast.unparse(node), mode="eval").body)
+        )
+
+        if not preserve_shape or _shape_atoms(candidate, scalar_names) == required:
+            return candidate
+        return node
+
     def _transform_call(node, extra_nonneg, cdiv_defs, sub1_defs):
         intrinsic = _tl_intrinsic(node.func)
 
-        if intrinsic not in {"load", "store"}:
+        if intrinsic not in {"load", "store", "where"}:
             return node
 
-        mask_kw = next((kw for kw in node.keywords if kw.arg == "mask"), None)
+        if intrinsic == "where":
+            if len(node.args) != 3 or node.keywords:
+                return node
 
-        if mask_kw is None:
-            return node
+            mask_expr = node.args[0]
+            clauses = _flatten_and(mask_expr)
+
+            if len(clauses) < 2:
+                return node
+
+            mask_kw = None
+        else:
+            mask_kw = next((kw for kw in node.keywords if kw.arg == "mask"), None)
+
+            if mask_kw is None:
+                return node
+
+            mask_expr = mask_kw.value
+            clauses = _flatten_and(mask_expr)
 
         if intrinsic == "load" and node.args:
             node.args[0] = _simplify_broadcast_mod(
                 node.args[0], extra_nonneg, cdiv_defs
             )
 
-        clauses = _flatten_and(mask_kw.value)
-        original_axes = _broadcast_axes(mask_kw.value)
+        original_axes = _broadcast_axes(mask_expr)
 
         if original_axes is None:
             return node
+
+        # Collect proven `0 <= a < d` bounds from mask clauses and `mask` itself:
+        # `(a // d) < 1` with `a >= 0, d >= 1` is equivalent to `a < d` and
+        # implies `a // d == 0` and `a % d == a` on every unmasked lane.
+        bounded_pairs = []
+        rewritten_clauses = []
+
+        for clause in clauses:
+            if isinstance(clause, ast.Name) and clause.id == "mask":
+                bounded_pairs.extend(parsed_mask_bounds)
+                rewritten_clauses.append(clause)
+                continue
+
+            if (
+                isinstance(clause, ast.Compare)
+                and len(clause.ops) == 1
+                and isinstance(clause.ops[0], ast.Lt)
+                and _integer(clause.comparators[0], 1)
+                and _binary(clause.left, ast.FloorDiv)
+                and _is_nonneg(clause.left.left, extra_nonneg, cdiv_defs)
+                and _is_pos_divisor(clause.left.right, cdiv_defs)
+            ):
+                lhs, rhs = clause.left.left, clause.left.right
+                bounded_pairs.append((lhs, rhs))
+                rewritten_clauses.append(
+                    ast.Compare(
+                        left=lhs,
+                        ops=[ast.Lt()],
+                        comparators=[rhs],
+                    )
+                )
+                continue
+
+            if (
+                isinstance(clause, ast.Compare)
+                and len(clause.ops) == 1
+                and isinstance(clause.ops[0], ast.Lt)
+                and _is_nonneg(clause.left, extra_nonneg, cdiv_defs)
+                and _is_pos_divisor(clause.comparators[0], cdiv_defs)
+            ):
+                bounded_pairs.append((clause.left, clause.comparators[0]))
+
+            rewritten_clauses.append(clause)
+
+        if bounded_pairs:
+            if intrinsic in {"load", "store"} and node.args:
+                node.args[0] = _rewrite_bounded_div_mod(node.args[0], bounded_pairs)
+
+            candidate_clauses = [
+                _rewrite_bounded_div_mod(c, bounded_pairs, preserve_shape=False)
+                for c in rewritten_clauses
+            ]
+
+            if _broadcast_axes(_rebuild_and(candidate_clauses)) == original_axes:
+                clauses = candidate_clauses
+            else:
+                clauses = rewritten_clauses
+        else:
+            clauses = rewritten_clauses
+
+        # Deduplicate identical mask clauses exposed by rewriting.
+        seen_clauses = set()
+        deduped_clauses = []
+
+        for c in clauses:
+            key = ast.dump(c)
+
+            if key not in seen_clauses:
+                seen_clauses.add(key)
+                deduped_clauses.append(c)
+
+        clauses = deduped_clauses
 
         tiled_bounds = [
             bound
@@ -1697,9 +1957,16 @@ def canonicalize_masks_and_broadcast_loads(
 
             reduced.append(clause)
 
+        if intrinsic == "where":
+            if reduced and _broadcast_axes(_rebuild_and(reduced)) == original_axes:
+                node.args[0] = _rebuild_and(reduced)
+
+            return node
+
         if intrinsic == "store":
             if reduced and _broadcast_axes(_rebuild_and(reduced)) == original_axes:
                 mask_kw.value = _rebuild_and(reduced)
+
             return node
 
         ptr_axes = _broadcast_axes(node.args[0]) if node.args else frozenset()
@@ -1819,9 +2086,20 @@ def canonicalize_masks_and_broadcast_loads(
 
             class CallRewriter(ast.NodeTransformer):
                 def visit_Call(self, call):
-                    self.generic_visit(call)
+                    if _tl_intrinsic(call.func) not in {"load", "store", "where"}:
+                        return self.generic_visit(call)
 
-                    return _transform_call(call, local_nonneg, local_cdiv, local_sub1)
+                    start = len(edits)
+                    original = ast.dump(call)
+                    self.generic_visit(call)
+                    result = _transform_call(call, local_nonneg, local_cdiv, local_sub1)
+
+                    if ast.dump(result) != original:
+                        # The replacement includes all changed nested calls.
+                        del edits[start:]
+                        edits.append(_edit(call, ast.unparse(result)))
+
+                    return result
 
             CallRewriter().visit(statement)
 
@@ -1856,6 +2134,5 @@ def canonicalize_masks_and_broadcast_loads(
                     local_sub1.pop(target_id, None)
 
     _visit_block(tree.body, nonneg_base, {}, {})
-    ast.fix_missing_locations(tree)
 
-    return ast.unparse(tree)
+    return _apply_edits(body, edits)

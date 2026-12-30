@@ -1608,12 +1608,29 @@ class _ApplicationSSABuilder:
         )
 
     def _lower_linalg_call(self, name, node, operands, operations):
+        dot_attrs = {}
+
+        if name in {"matmul", "dot"}:
+            for keyword in node.keywords:
+                if keyword.arg == "input_precision" and isinstance(
+                    keyword.value, ast.Constant
+                ):
+                    precision = keyword.value.value
+
+                    if precision is None:
+                        continue
+
+                    if precision not in {"ieee", "tf32", "tf32x3"}:
+                        raise _lowering_error(node, "Unknown dot input precision")
+
+                    dot_attrs["input_precision"] = precision
+
         if name in {"matmul", "dot"} and len(operands) >= 3:
             result = self._emit(
                 operations,
                 "linalg.matmul" if name == "matmul" else "linalg.dot",
                 operands=(operands[0].name, operands[1].name),
-                attrs={"dtype_ref": operands[2].name},
+                attrs={"dtype_ref": operands[2].name, **dot_attrs},
                 result_type=operands[2].type,
             )
             self._store_intrinsic_result(operations, operands[2], result, name)
@@ -1635,6 +1652,7 @@ class _ApplicationSSABuilder:
                 operations,
                 "linalg.dot" if name == "dot" else "linalg.matmul",
                 operands=tuple(value.name for value in operands),
+                attrs=dot_attrs,
                 result_type=result_type,
             )
 

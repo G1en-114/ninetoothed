@@ -14,12 +14,46 @@ from ninetoothed.backends.emitters.base import EmitterTarget, ModuleRenderContex
 from ninetoothed.backends.emitters.expressions import replace_symbols
 from ninetoothed.backends.emitters.triton_optimizations import (
     canonicalize_masks_and_broadcast_loads,
+    cse_loads,
     fuse_dot_accumulators,
     optimize_body,
 )
 from ninetoothed.compiler.layout import LayoutTransfer, serialize_layout_transfer
 from ninetoothed.ir import Kernel, ssa
 from ninetoothed.naming import is_meta
+
+
+def _uniform_initializer(name, operations):
+    """Identify scalarized tensor fills, including arithmetic on uniform fills."""
+    pending = [name]
+    seen = set()
+
+    while pending:
+        current = pending.pop()
+
+        if current in seen:
+            continue
+
+        seen.add(current)
+        operation = operations.get(current)
+
+        if operation is None:
+            return False
+
+        opcode = operation.opcode
+
+        if opcode in {"arith.constant", "tensor.zeros", "tensor.full"}:
+            continue
+
+        if not operation.operands or not (
+            opcode.startswith(("arith.", "math.", "cmp."))
+            or opcode in {"select.where", "tensor.cast"}
+        ):
+            return False
+
+        pending.extend(operation.operands)
+
+    return True
 
 
 def _legal_pre_tiled_block(shape, *, max_numel):
@@ -204,11 +238,15 @@ class TritonTarget(EmitterTarget):
     source_route: str = "ssa-unified-triton-emitter"
     vector_value_semantics: bool = True
     max_vector_numel: int | None = 1 << 20
+    reduce_min_via_max: bool = False
 
     def program_id(self, axis: int = 0) -> str:
         return f"tl.program_id({axis})"
 
     def vector_reduce(self, operator: str, operand: str, axis: int) -> str:
+        if operator == "min" and self.reduce_min_via_max:
+            return f"_nt_reduce_min({operand}, {axis})"
+
         return f"tl.{operator}({operand}, axis={axis})"
 
     def dtype_sample(self, dtype: str) -> str:
@@ -283,6 +321,17 @@ class TritonTarget(EmitterTarget):
 
     def cast_like(self, value, reference):
         return f"_nt_cast_like({value}, {reference})"
+
+    def render_block_dot(self, operation, args):
+        precision = operation.attrs.get("input_precision")
+
+        if precision is None:
+            return super().render_block_dot(operation, args)
+
+        if precision not in {"ieee", "tf32", "tf32x3"}:
+            raise ValueError(f"Unknown dot input precision: {precision!r}.")
+
+        return f"tl.dot({args[0]}, {args[1]}, input_precision={precision!r})"
 
     def coerce_dot_args(self, operation, args, context):
         metadata = _target_metadata(context.kernel)
@@ -543,13 +592,7 @@ class TritonTarget(EmitterTarget):
         if value.type.kind != "tensor" or not name.startswith("%"):
             return False
 
-        operation = context.operations.get(name)
-
-        return operation is not None and operation.opcode in {
-            "arith.constant",
-            "tensor.zeros",
-            "tensor.full",
-        }
+        return _uniform_initializer(name, context.operations)
 
     def schedule_context(self, context: ModuleRenderContext) -> ModuleRenderContext:
         program = context.kernel.ssa
@@ -752,17 +795,20 @@ class TritonTarget(EmitterTarget):
             for tensor in kernel.tensors
             if tensor.attrs.get("source_ndim", tensor.ndim) == 0
         }
+        scalar_shape_params = set(context.shape_params) - scalar_args
+        positive_sizes = {name for name in scalar_shape_params if "_size_" in name}
+        reserved_names = (
+            *context.variables,
+            *context.outputs,
+            *context.shape_params,
+        )
         body = optimize_body(
             body,
-            index_names=(set(context.shape_params) - scalar_args)
+            index_names=scalar_shape_params
             | {self.index_name, "offsets", "BLOCK"}
             | positive_tiles,
             positive_tiles={"BLOCK", *positive_tiles},
-            reserved_names=(
-                *context.variables,
-                *context.outputs,
-                *context.shape_params,
-            ),
+            reserved_names=reserved_names,
             rewrite_2d_coordinates=(
                 target_metadata.get(
                     "triton_rewrite_linalg_coordinates",
@@ -772,23 +818,27 @@ class TritonTarget(EmitterTarget):
                 else target_metadata.get("triton_rewrite_2d_coordinates", True)
             ),
             simplify_cse_temporaries=target_metadata.get(
-                "triton_simplify_cse_temporaries", False
+                "triton_simplify_cse_temporaries", True
             ),
+            scalar_index_names=scalar_shape_params,
+            positive_sizes=positive_sizes,
         )
 
-        if target_metadata.get("triton_dot_accumulator", False):
+        if target_metadata.get("triton_dot_accumulator", True):
             body = fuse_dot_accumulators(body)
 
-        if target_metadata.get("triton_canonical_masks", False):
+        if target_metadata.get("triton_canonical_masks", True):
+            # A flat launch can compute a signed linear index past the last
+            # valid element. Retain its explicit lower memory bound.
             nonnegative_names = (
-                {
-                    name
-                    for name in set(context.shape_params) - scalar_args
-                    if "_stride_" not in name
-                }
-                | {self.index_name, "offsets", "BLOCK"}
+                {name for name in scalar_shape_params if "_stride_" not in name}
+                | {"offsets", "BLOCK"}
                 | positive_tiles
             )
+
+            if context.block_program or context.vector_program:
+                nonnegative_names.add(self.index_name)
+
             outer_grid_bounds = (
                 tuple(
                     replace_symbols(
@@ -803,12 +853,20 @@ class TritonTarget(EmitterTarget):
                 if len(context.outer_axes) == 2 and context.block_program
                 else ()
             )
+            mask_bounds = (
+                (("offsets", str(context.total)),)
+                if context.vector_program and str(context.total) in positive_sizes
+                else ()
+            )
             body = canonicalize_masks_and_broadcast_loads(
                 body,
                 nonnegative_names=nonnegative_names,
                 positive_tiles={"BLOCK", *positive_tiles},
                 outer_grid_bounds=outer_grid_bounds,
+                positive_sizes=positive_sizes,
+                mask_bounds=mask_bounds,
             )
+            body = cse_loads(body, reserved_names=reserved_names)
 
         params = ",\n    ".join(
             (
@@ -1034,6 +1092,7 @@ from triton.language.extra import libdevice
 {_NT_COPYSIGN if "_nt_copysign(" in body else ""}
 {_NT_NEARBYINT if "_nt_nearbyint(" in body else ""}
 {_NT_ERF if "_nt_erf(" in body else ""}
+{_NT_REDUCE_MIN if "_nt_reduce_min(" in body else ""}
 
 @triton.jit
 def {kernel.kernel_name}_kernel(
@@ -1207,10 +1266,28 @@ TARGET = TritonTarget()
 
 
 def emit(kernel: Kernel):
-    return common.emit(kernel, TARGET)
+    target = TARGET
+
+    if _target_metadata(kernel).get("triton_reduce_min_via_max", False):
+        target = replace(TARGET, reduce_min_via_max=True)
+
+    return common.emit(kernel, target)
 
 
 __all__ = ["TARGET", "TritonTarget", "emit"]
+
+
+_NT_REDUCE_MIN = """
+
+@triton.jit
+def _nt_reduce_min(value, axis: tl.constexpr):
+    if value.dtype.is_floating():
+        return -tl.max(-value, axis=axis)
+    elif value.dtype == tl.int1:
+        return tl.max(tl.where(value, 0, 1), axis=axis) == 0
+    else:
+        return ~tl.max(~value, axis=axis)
+"""
 
 
 _CAST_LIKE = """

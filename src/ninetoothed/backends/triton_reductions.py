@@ -67,6 +67,7 @@ _OPERATIONS = frozenset(
         "tensor.view",
         "linalg.transpose",
         "shape.dim",
+        "index.offset",
         "tensor.cast",
         "reduce.sum",
         "reduce.max",
@@ -121,9 +122,23 @@ def analyze_block_reductions(program, context, *, allow_row_vector=False):
 
     if reason is None:
         rows = parallel_block_rows(schedule, context) if allow_row_vector else None
+        static_block = (
+            rows is None
+            and allow_row_vector
+            and not schedule.get("row_group", {}).get("enabled")
+            and is_static_parallel_block(schedule, context)
+        )
 
         if rows is not None:
             result["parallel_block"] = rows
+
+            if any(
+                op.opcode == "tensor.extract" for op in program.blocks[0].operations
+            ):
+                result["indexed_loads"] = True
+
+        if static_block:
+            result["static_parallel_block"] = True
 
         group = schedule.get("row_group", {}) if allow_row_vector else {}
         constraints = tuple(
@@ -139,6 +154,52 @@ def analyze_block_reductions(program, context, *, allow_row_vector=False):
             result["program_constraints"] = constraints
 
     return result
+
+
+def _indexed_sources(operations, context, rows):
+    """Identify tables used only by fully indexed loads in a row block.
+
+    A source table has no tile of its own. Its physical extents do not
+    participate in the grid or the SSA tile budget. Its indices and the
+    gathered tile still have to pass all the usual domain and size checks.
+    """
+    extracts = [op for op in operations if op.opcode == "tensor.extract"]
+
+    if not extracts:
+        return frozenset()
+
+    if rows is None:
+        return None
+
+    tensors = {tensor.name: tensor for tensor in context.tensors}
+    sources = set()
+
+    for op in extracts:
+        source = tensors.get(op.operands[0])
+
+        if (
+            not op.attrs.get("source")
+            or not op.attrs.get("index_broadcast")
+            or source is None
+            or source.layout is None
+            or source.layout.levels
+            or source.jagged_dim is not None
+            or source.attrs.get("layout_operations")
+            or len(op.operands) != source.ndim + 1
+            or tuple(map(str, op.results[0].type.shape))
+            != (rows["rows"], str(rows["width"]))
+        ):
+            return None
+
+        sources.add(source.name)
+
+    for op in operations:
+        operands = op.operands[1:] if op.opcode == "tensor.extract" else op.operands
+
+        if not sources.isdisjoint(operands):
+            return None
+
+    return sources
 
 
 def _rejection(
@@ -165,7 +226,13 @@ def _rejection(
     if not reductions:
         return "no reductions"
 
-    if any(op.regions or op.opcode not in _OPERATIONS for op in operations):
+    rows = parallel_block_rows(schedule, context) if allow_row_vector else None
+    sources = _indexed_sources(operations, context, rows)
+
+    if sources is None or any(
+        op.regions or (op.opcode not in _OPERATIONS and op.opcode != "tensor.extract")
+        for op in operations
+    ):
         return "unsupported operation or region"
 
     stores = tuple(op for op in operations if op.opcode == "mem.store")
@@ -180,7 +247,11 @@ def _rejection(
 
     output = store.operands[1]
 
-    if any(output in op.operands for op in operations[:-1]):
+    if any(
+        output in op.operands
+        and (not sources or op.opcode not in {"index.offset", "shape.dim"})
+        for op in operations[:-1]
+    ):
         return "output is also read"
 
     values = {value.name: value for value in program.inputs}
@@ -197,12 +268,21 @@ def _rejection(
     total_elements = 0
     group = schedule.get("row_group", {}) if allow_row_vector else {}
     reduction = schedule.get("reduction", {})
-    rows = parallel_block_rows(schedule, context) if allow_row_vector else None
+    static_block = (
+        rows is None
+        and allow_row_vector
+        and not group.get("enabled")
+        and is_static_parallel_block(schedule, context)
+    )
+    max_rank = 3 if static_block else 2
 
     for value in values.values():
+        if value.name in sources:
+            continue
+
         shape = _block_shape(value.type.shape, rows)
 
-        if shape is None or len(shape) > 2:
+        if shape is None or len(shape) > max_rank:
             return "requires static rank-zero, rank-one, or rank-two values"
 
         if any(extent & (extent - 1) for extent in shape):
@@ -212,6 +292,15 @@ def _rejection(
 
         if rows is not None:
             if elements > rows["max_elements"]:
+                return "parallel row block element budget exceeded"
+
+            total_elements += elements
+
+            continue
+
+        if static_block:
+            # Static blocks cannot shrink their row count during tuning.
+            if elements > min(max_block_elements, parallel_block_max_elements(context)):
                 return "parallel row block element budget exceeded"
 
             total_elements += elements
@@ -237,7 +326,15 @@ def _rejection(
     if (
         rows is not None
         and rows["padded_width"] != rows["width"]
-        and any(op.opcode == "tensor.view" for op in operations)
+        and any(
+            op.opcode == "tensor.view"
+            and (
+                not sources
+                or tuple(map(str, values[op.operands[0]].type.shape)) != (rows["rows"],)
+                or tuple(map(str, op.results[0].type.shape)) != (rows["rows"], "1")
+            )
+            for op in operations
+        )
     ):
         # A view would reshape the padded block with the unpadded width.
         return "padded row blocks do not support views"
@@ -263,8 +360,15 @@ def _rejection(
         axis = op.attrs.get("axis")
 
         # An unresolved dtype is emitted with a dtype-generic identity, like
-        # the row-vector path; other concrete dtypes stay unsupported.
-        if normalize_dtype(op.results[0].type.dtype) not in {None, "float32"}:
+        # the row-vector path; checked row coarsening also accepts integer/bool
+        # reductions because its block lowering matches the row-vector identity.
+        allowed_dtypes = (
+            {None, "float32", "int32", "uint32", "int64", "uint64", "bool"}
+            if group.get("launch_checked_sizes")
+            else {None, "float32"}
+        )
+
+        if normalize_dtype(op.results[0].type.dtype) not in allowed_dtypes:
             return "requires FP32 reduction results"
 
         if isinstance(axis, bool) or not isinstance(axis, int):
@@ -280,7 +384,7 @@ def _rejection(
     )
 
     for value in program.inputs:
-        if value.type.kind != "tensor":
+        if value.type.kind != "tensor" or value.name in sources:
             continue
 
         tensor = tensors.get(value.name)
@@ -445,7 +549,12 @@ def _symbolic_domains(program, context):
     for value in program.inputs:
         tensor = tensors.get(value.name)
 
-        if value.type.kind != "tensor" or tensor is None or tensor.layout is None:
+        if (
+            value.type.kind != "tensor"
+            or tensor is None
+            or tensor.layout is None
+            or not tensor.layout.levels
+        ):
             continue
 
         rendered = tuple(axis.render() for axis in tensor.layout.view_shape)
@@ -495,6 +604,32 @@ def _validated_program_domains(reduction):
         groups.append(pair)
 
     return frozenset(groups[0]) if len(groups) == 1 else frozenset()
+
+
+def is_static_parallel_block(schedule, context) -> bool:
+    """Whether a row-vector reduction already tiles multiple static power-of-two rows."""
+    reduction = schedule.get("reduction", {})
+
+    if reduction.get("mode") != "row-vector" or schedule.get("row_group", {}).get(
+        "enabled"
+    ):
+        return False
+
+    value_shape = _static_shape(reduction.get("value_shape", ()))
+    parallel_shape = _static_shape(reduction.get("parallel_shape", ()))
+
+    if (
+        value_shape is None
+        or parallel_shape is None
+        or not 2 <= len(value_shape) <= 3
+        or prod(parallel_shape) < 2
+    ):
+        return False
+
+    if any(extent & (extent - 1) for extent in value_shape):
+        return False
+
+    return prod(value_shape) <= parallel_block_max_elements(context)
 
 
 def parallel_block_rows(schedule, context):

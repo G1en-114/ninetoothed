@@ -14,19 +14,27 @@ from ninetoothed.symbol import Symbol
 ROW_COARSENING = contextvars.ContextVar("ninetoothed_row_coarsening", default=None)
 
 
+_COARSENABLE_PRE_TILE_OPS = frozenset(
+    {"unsqueeze", "squeeze", "expand", "permute", "flatten"}
+)
+
+
 def _coarsened_tile_shape(tensor, tile_shape, strides, dilation, floor_mode):
-    """Widen ``root.tile((1, w))`` / ``root.tile((1,))`` to ``rows`` rows.
+    """Widen ``tensor.tile((1, w))`` / ``tensor.tile((1,))`` to ``rows`` rows.
 
     Only active while the compiler re-arranges a row reduction; the leading
-    axis of a root tensor is the row axis, for both the reduced 2-D input and
-    a per-row 1-D output.  A row-broadcast vector ``v[None, :].expand((n, -1))``
-    is widened the same way, since all of its rows are the same.
+    axis of a regular untiled 1-D or 2-D view is the independent row axis, for
+    both reduced 2-D inputs and per-row 1-D outputs.
     """
     rows = ROW_COARSENING.get()
 
     if (
         rows is None
-        or not (tensor.source is tensor or _is_row_broadcast(tensor))
+        or not (
+            tensor.source is tensor
+            or _is_row_broadcast(tensor)
+            or _is_coarsenable_view(tensor)
+        )
         or tensor.ndim not in (1, 2)
         or strides is not None
         or dilation is not None
@@ -38,6 +46,14 @@ def _coarsened_tile_shape(tensor, tile_shape, strides, dilation, floor_mode):
         return tile_shape
 
     return (rows, *tile_shape[1:])
+
+
+def _is_coarsenable_view(tensor):
+    """Whether ``tensor`` is built from regular untiled view operations."""
+    return bool(tensor._history) and all(
+        func.__name__ in _COARSENABLE_PRE_TILE_OPS
+        for func, _args, _kwargs in tensor._history
+    )
 
 
 def _is_full_slice(index):

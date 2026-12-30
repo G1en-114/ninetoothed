@@ -400,16 +400,21 @@ def _positive_power_of_two(value, default, name):
     return number
 
 
+_COARSENABLE_LAYOUT_OPS = frozenset(
+    {"tile", "expand", "unsqueeze", "squeeze", "flatten", "permute"}
+)
+
+
 def _uniformly_coarsened(module, rows, extent):
     """Require every arranged tensor to move to the same ``rows``-row tiles.
 
     Coarsening is only equivalent when all row tensors move to ``rows``-row
-    tiles together; a tensor arranged any other way (a permutation, a slice,
-    a multi-level tile) would keep one-row tiles and split the program
-    domains.  Two broadcast forms of a per-column vector are row independent
-    and allowed: ``v[None, :].expand((n, -1)).tile((1, w))``, which the
-    coarsened arrangement widens like a row tensor, and
-    ``v.tile((w,)).expand((m, -1))``, whose single tile is shared by all rows.
+    tiles together; a tensor arranged with unsupported layout ops or
+    multi-level tiling would split the program domains. Two broadcast forms of
+    a per-column vector are row independent and allowed:
+    ``v[None, :].expand((n, -1)).tile((1, w))``, which the coarsened
+    arrangement widens like a row tensor, and ``v.tile((w,)).expand((m, -1))``,
+    whose single tile is shared by all rows.
     """
     arranged = 0
 
@@ -425,11 +430,15 @@ def _uniformly_coarsened(module, rows, extent):
         if attrs.get("custom_tiling", True):
             return False
 
-        if operations in {("tile",), ("expand", "tile", "unsqueeze")}:
+        if operations in {("tile",), ("expand", "tile", "unsqueeze")} or (
+            "tile" in operations
+            and "flatten" in operations
+            and set(operations) <= _COARSENABLE_LAYOUT_OPS
+        ):
             if len(shape) not in (1, 2) or shape[0] != str(rows):
                 return False
 
-            if operations != ("tile",) and (
+            if operations == ("expand", "tile", "unsqueeze") and (
                 attrs.get("source_ndim") != 1 or len(shape) != 2
             ):
                 return False

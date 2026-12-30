@@ -732,3 +732,139 @@ def test_rewrite_2d_coordinates_can_be_disabled():
 
     assert "//" in disabled
     assert ast.unparse(ast.parse(enabled)) == "result = index * 8 + tl.arange(0, B)"
+
+
+def test_gather_reuses_one_index_across_address_and_bounds():
+    row = "tl.load(ids + index, mask=valid, other=0)"
+    body = _optimize(
+        f"value = tl.load(data + {row} * B, mask=({row} >= 0) & ({row} < size), other=0)\n"
+        f"result = tl.where({row} < size, value, 0)\n"
+    )
+    assert body.count("tl.load(ids") == 1
+    assert body.count("tl.load(data") == 1
+    assert body.count("_nt_load_1") == 5
+    ast.parse(body)
+
+
+@pytest.mark.parametrize(
+    "barrier",
+    (
+        "tl.store(alias + index, value)",
+        "index = index + 1",
+        "result = tl.load(other + index, volatile=True)",
+        "result = unknown(value)",
+    ),
+)
+def test_gather_cse_observes_effects_and_changed_indices(barrier):
+    row = "tl.load(ids + index)"
+    gather = f"tl.load(data + {row}, mask={row} < size, other=0)"
+    body = _optimize(f"value = {gather}\n{barrier}\nnext_value = {gather}\n")
+    assert body.count("tl.load(ids") == 2
+    assert body.count("tl.load(data") == 2
+    ast.parse(body)
+
+
+def test_nested_volatile_or_unknown_load_prevents_hoisting():
+    for row in ("tl.load(ids, volatile=True)", "unknown(tl.load(ids))"):
+        body = _optimize(f"value = tl.load(data + {row}, mask={row} < size)\n")
+        assert body.count("tl.load(ids") == 2
+        assert "_nt_load_" not in body
+
+
+@pytest.mark.parametrize(
+    "lane", ("tl.arange(0, 16)[None, :]", "tl.arange(0, B)[:, None]")
+)
+def test_bounded_lane_arithmetic_preserves_broadcast_shape(lane):
+    divisor = "B" if "B" in lane else "32"
+    result = _optimize(
+        f"remainder = {lane} % {divisor}\nquotient = {lane} // {divisor}"
+    )
+    assert "//" not in result and "%" not in result
+    namespace = {"tl": SimpleNamespace(arange=torch.arange), "B": 8}
+    exec(result, namespace)
+    expected = eval(lane, namespace)
+    torch.testing.assert_close(namespace["remainder"], expected)
+    torch.testing.assert_close(namespace["quotient"], torch.zeros_like(expected))
+    assert "//" in _optimize(f"quotient = {lane} // 4")
+    assert "%" in _optimize(f"remainder = {lane} % unknown_tile")
+
+
+def test_vector_division_temporary_keeps_its_axis():
+    body = optimize_body(
+        "a = (offsets // B) * 0\nb = offsets // B\n",
+        index_names={"offsets", "B"},
+        positive_tiles={"B"},
+        reserved_names=set(),
+        simplify_cse_temporaries=True,
+    )
+    namespace = {"offsets": torch.arange(12)[:, None], "B": 4}
+    exec(body, namespace)
+    torch.testing.assert_close(namespace["a"], torch.zeros_like(namespace["offsets"]))
+    torch.testing.assert_close(namespace["b"], namespace["offsets"] // 4)
+
+
+def test_existing_temporary_name_does_not_imply_a_scalar():
+    body = optimize_body(
+        "_nt_div_0 = 1\n_nt_div_0 = offsets\na = _nt_div_0 * 0\n"
+        "b = B // 2\nc = B // 2\n",
+        index_names={"offsets", "B"},
+        positive_tiles={"B"},
+        reserved_names=set(),
+        simplify_cse_temporaries=True,
+    )
+    namespace = {"offsets": torch.arange(12)[:, None], "B": 4}
+    exec(body, namespace)
+    torch.testing.assert_close(namespace["a"], torch.zeros_like(namespace["offsets"]))
+    assert namespace["b"] == namespace["c"] == 2
+
+
+def test_scatter_shares_index_inside_the_store_only():
+    load = "tl.load(ids, mask=valid, other=-1)"
+    source = _optimize(
+        f"before = {load}\n"
+        f"tl.store(base + {load}, 7, mask=({load} >= 0) & ({load} < size))\n"
+        f"after = {load}\n"
+    )
+    assert source.count(load) == 3
+    memory = {0: 0}
+    reads = []
+
+    def read(pointer, mask, other):
+        reads.append(pointer)
+
+        return memory[pointer] if mask else other
+
+    def write(pointer, value, mask):
+        if mask:
+            memory[pointer] = value
+
+    scope = {
+        "tl": SimpleNamespace(load=read, store=write),
+        "valid": True,
+        "ids": 0,
+        "base": 0,
+        "size": 1,
+    }
+    exec(source, scope)
+    assert reads == [0, 0, 0]
+    assert (scope["before"], scope["after"]) == (0, 7)
+
+
+@pytest.mark.parametrize(
+    "effect",
+    ("side_effect()", "tl.load(ids, volatile=True)", "tl.atomic_add(base, 1)"),
+)
+def test_scatter_with_an_effectful_argument_remains_untouched(effect):
+    source = f"tl.store(base + tl.load(ids), {effect}, mask=tl.load(ids) < size)"
+    assert _optimize(source) == source
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "v = tl.load(p + tl.load(ids + i % B), mask=i < B, other=0)",
+        "tl.store(p + tl.load(ids + i % B), v, mask=i < B)",
+    ],
+)
+def test_outer_mask_does_not_relax_bounds_of_a_nested_read(body):
+    assert "ids + i % B" in _canonical(body)

@@ -464,7 +464,11 @@ class AnalyzeEffects(Pass):
         reductions = sum(1 for opcode in opcodes if opcode.startswith("reduce."))
         loops = sum(1 for opcode in opcodes if opcode == "scf.for")
         dot_input_dtypes = _linalg_input_dtypes(program)
-        reduction_analysis = analyze_reductions(program, context.tensors)
+        reduction_analysis = analyze_reductions(
+            program,
+            context.tensors,
+            merge_program_constraints=context.backend == Target.TRITON,
+        )
         layout_transfer = analyze_layout_transfer(program, context.tensors)
 
         program = _with_metadata(

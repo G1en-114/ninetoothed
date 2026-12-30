@@ -889,3 +889,52 @@ def test_mtt_s4000_triton_lowering():
     source = compilation.artifact.primary_source
     assert "_nt_nearbyint(" in source
     assert "libdevice.nearbyint(" not in source
+
+
+def test_mtt_s5000_triton_lowering():
+    platform = "moore-threads-mtt-s5000"
+    target = resolve_target_context("triton", platform=platform)
+    assert target.platform.compute_arch == "musa-31"
+    assert target.device_types == ("musa",)
+    target.validate_capabilities(("reduction.min",))
+    target.validate_materialization("jit")
+
+    def arrange(x, out):
+        return x.tile((32,)), out.tile((32,))
+
+    def apply(x, out):
+        out = ntl.libdevice.nearbyint(x)  # noqa: F841
+
+    compilation = DEFAULT_COMPILER.compile(
+        CompileRequest(
+            arrangement=arrange,
+            application=apply,
+            tensors=(Tensor(1), Tensor(1)),
+            backend="triton",
+            platform=platform,
+            kernel_name="musa_s5000_round_probe",
+        )
+    )
+    source = compilation.artifact.primary_source
+    assert "_nt_nearbyint(" in source
+    assert "libdevice.nearbyint(" not in source
+
+    def arrange_min(x, out):
+        return x.tile((1, 16)), out.tile((1,))
+
+    def apply_min(x, out):
+        out = ntl.min(x, axis=1)  # noqa: F841
+
+    min_compilation = DEFAULT_COMPILER.compile(
+        CompileRequest(
+            arrangement=arrange_min,
+            application=apply_min,
+            tensors=(Tensor(2), Tensor(1)),
+            backend="triton",
+            platform=platform,
+            kernel_name="musa_s5000_min_probe",
+        )
+    )
+    min_source = min_compilation.artifact.primary_source
+    assert "_nt_reduce_min(" in min_source
+    assert "tl.min(" not in min_source

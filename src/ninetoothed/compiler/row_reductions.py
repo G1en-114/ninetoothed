@@ -98,6 +98,7 @@ class GroupReductionRows(Pass):
                         "reduce.sum",
                         "reduce.max",
                         "reduce.min",
+                        "index.offset",
                         "tensor.cast",
                         "tensor.view",
                         "shape.dim",
@@ -116,12 +117,23 @@ class GroupReductionRows(Pass):
             or len(tensor.layout.levels) != 1
             or tensor.attrs.get("layout_operations") is None
             or set(tensor.attrs["layout_operations"])
-            - {
-                "tile",
-                "expand",
-                "unsqueeze",
-                "squeeze",
-            }
+            - (
+                {
+                    "tile",
+                    "expand",
+                    "unsqueeze",
+                    "squeeze",
+                    "flatten",
+                    "permute",
+                }
+                if launch_checked_sizes
+                else {
+                    "tile",
+                    "expand",
+                    "unsqueeze",
+                    "squeeze",
+                }
+            )
             or tensor.attrs.get("custom_tiling", True)
             for tensor in context.tensors
             if tensor.attrs.get("source_ndim", tensor.ndim)
@@ -197,6 +209,37 @@ class GroupReductionRows(Pass):
 
         if reason is None and launch_checked_sizes:
             schedule["row_group"]["launch_checked_sizes"] = True
+            group_rows = int(str(shape[0]))
+            logical_rows = []
+
+            for tensor in context.tensors:
+                if (
+                    not tensor.attrs.get("source_ndim", tensor.ndim)
+                    or tensor.layout is None
+                ):
+                    continue
+
+                ops = tuple(tensor.attrs.get("layout_operations") or ())
+
+                if "flatten" in ops:
+                    if len(tensor.layout.view_shape) == 2:
+                        size_constraints.append(
+                            ((tensor.layout.view_shape[1].render(),), ("1",))
+                        )
+
+                    extracted = _logical_rows_from_view_axis(
+                        tensor.layout.view_shape[0], group_rows
+                    )
+
+                    if extracted is not None:
+                        logical_rows.append(extracted)
+
+            if len(logical_rows) >= 2:
+                reference_rows = logical_rows[0]
+
+                for other_rows in logical_rows[1:]:
+                    if other_rows != reference_rows:
+                        size_constraints.append(((other_rows,), (reference_rows,)))
 
             # A tiled 1D vector expanded across rows reads its first tile for
             # every row. Validate both its width and outer row domain at launch.
@@ -257,6 +300,43 @@ class GroupReductionRows(Pass):
         return replace(
             program, metadata=dict(program.metadata) | {"schedule": schedule}
         )
+
+
+def _logical_rows_from_view_axis(expr, rows):
+    """Extract logical row count ``N`` from ``((N - (rows - 1) - 1 + rows - 1) // rows) + 1``."""
+    if (
+        expr.op == "add"
+        and len(expr.operands) == 2
+        and expr.operands[1].op == "constant"
+        and expr.operands[1].value == 1
+    ):
+        div = expr.operands[0]
+
+        if (
+            div.op == "floordiv"
+            and len(div.operands) == 2
+            and div.operands[1].op == "constant"
+            and div.operands[1].value == rows
+        ):
+            num = div.operands[0]
+
+            if (
+                num.op == "sub"
+                and num.operands[1].op == "constant"
+                and num.operands[1].value == 1
+                and num.operands[0].op == "add"
+                and num.operands[0].operands[1].op == "constant"
+                and num.operands[0].operands[1].value == rows
+                and num.operands[0].operands[0].op == "sub"
+                and num.operands[0].operands[0].operands[1].op == "constant"
+                and num.operands[0].operands[0].operands[1].value == 1
+                and num.operands[0].operands[0].operands[0].op == "sub"
+                and num.operands[0].operands[0].operands[0].operands[1].op == "constant"
+                and num.operands[0].operands[0].operands[0].operands[1].value
+                == rows - 1
+            ):
+                return num.operands[0].operands[0].operands[0].operands[0].render()
+    return None
 
 
 def _per_row_result_shapes(reduction):

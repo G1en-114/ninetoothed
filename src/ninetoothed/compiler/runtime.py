@@ -9,6 +9,7 @@ import sys
 import tempfile
 import weakref
 from dataclasses import dataclass, replace
+from itertools import combinations
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Callable
@@ -20,7 +21,6 @@ from ninetoothed.compiler.cache import (
     write_manifest,
     write_source,
 )
-from ninetoothed.compiler.layout_runtime import memory_spans_overlap
 from ninetoothed.dtype import normalize_dtype
 from ninetoothed.ir import LaunchABI, LaunchBinding, ir_to_dict
 from ninetoothed.ir.frozen import freeze
@@ -921,7 +921,9 @@ def _structural_scalar_sources(abi):
     )
 
 
-def _structural_call_key(abi, scalar_sources, args, kwargs):
+def _structural_call_key(
+    abi, scalar_sources, args, kwargs, tensor_type=None, tensor_pairs=None
+):
     """Return a pointer-independent key for a call, or ``None`` if unsafe.
 
     The verified call cache above is keyed by tensor object identity, so a
@@ -929,13 +931,14 @@ def _structural_call_key(abi, scalar_sources, args, kwargs):
     never hits it and re-runs the full launch preparation on every call.  A
     launch whose kernel arguments are only tensors (passed through from the
     call) plus values derived from shapes and strides is fully determined by
-    this key: each tensor's type, shape, strides, dtype and device, each
-    literal argument's value, and which tensor arguments overlap in memory
-    (aliasing changes autotuning and in-place semantics).  The storage offset
-    is deliberately excluded: the kernel only sees the offset-adjusted data
-    pointer, so differently offset views (``x[i]`` in a loop) reuse one plan.
-    Tensors bound to scalar, meta or jagged parameters contribute their
-    contents, so such calls are never keyed.
+    this key: each tensor's type, shape, strides, dtype, device, each
+    literal argument's value, and which tensor
+    arguments overlap in memory (aliasing changes autotuning and in-place
+    semantics).  The storage offset is deliberately excluded: the kernel only
+    sees the offset-adjusted data pointer, so differently offset views
+    (``x[i]`` in a loop) reuse one plan. Triton checks pointer alignment
+    when invoking its compiled runner. Tensors bound to scalar, meta or
+    jagged parameters contribute their contents, so such calls are never keyed.
     """
     names = abi.public_args
     positional = len(args)
@@ -946,8 +949,33 @@ def _structural_call_key(abi, scalar_sources, args, kwargs):
     parts = [positional]
     spans = []
     tensors = []
+    items = zip(names, args) if not kwargs else (*zip(names, args), *kwargs.items())
 
-    for name, value in (*zip(names, args), *kwargs.items()):
+    for name, value in items:
+        # Exact PyTorch tensors expose their byte length directly. Keep the
+        # full stride-aware check for views, subclasses and other frameworks.
+        if type(value) is tensor_type and name not in scalar_sources:
+            try:
+                if value.is_contiguous():
+                    device = value.device
+                    ptr = value.data_ptr()
+                    nbytes = value.nbytes
+                    parts.append(
+                        (
+                            name,
+                            tensor_type,
+                            value.shape,
+                            value.stride(),
+                            value.dtype,
+                            device,
+                        )
+                    )
+                    spans.append((device, ptr, ptr + nbytes))
+                    tensors.append(value)
+                    continue
+            except (AttributeError, RuntimeError, TypeError):
+                pass
+
         stride = getattr(value, "stride", None)
 
         if callable(stride) and hasattr(value, "dtype") and hasattr(value, "shape"):
@@ -955,18 +983,28 @@ def _structural_call_key(abi, scalar_sources, args, kwargs):
                 return None
 
             try:
-                shape = tuple(value.shape)
-                strides = tuple(stride())
+                shape = value.shape
+                strides = stride()
                 device = value.device
+                ptr = value.data_ptr()
                 # No storage offset: kernels receive the offset-adjusted data
                 # pointer, and no shape/stride-derived binding depends on it,
                 # so views of one storage at different offsets share a plan.
                 parts.append((name, type(value), shape, strides, value.dtype, device))
-                spans.append(
-                    _structural_memory_span(
-                        device, shape, strides, value.data_ptr(), value.element_size()
+                is_contig = getattr(value, "is_contiguous", None)
+
+                if callable(is_contig) and is_contig():
+                    nbytes = value.numel() * value.element_size()
+                    spans.append(
+                        (device, 0, 0) if nbytes == 0 else (device, ptr, ptr + nbytes)
                     )
-                )
+                else:
+                    spans.append(
+                        _structural_memory_span(
+                            device, shape, strides, ptr, value.element_size()
+                        )
+                    )
+
                 tensors.append(value)
             except (AttributeError, RuntimeError, TypeError):
                 return None
@@ -978,18 +1016,30 @@ def _structural_call_key(abi, scalar_sources, args, kwargs):
 
         parts.append((name, type(value), _runtime_literal_key(value)))
 
-    if len(spans) < 2:
+    n_spans = len(spans)
+
+    if n_spans < 2:
         return (*parts, ())
 
-    overlaps = tuple(
-        (first, second, tensors[first] is tensors[second])
-        for first in range(len(spans))
-        for second in range(first + 1, len(spans))
-        if tensors[first] is tensors[second]
-        or memory_spans_overlap(spans[first], spans[second])
+    overlaps = []
+
+    pairs = (
+        tensor_pairs
+        if tensor_pairs is not None and n_spans == len(names)
+        else combinations(range(n_spans), 2)
     )
 
-    return (*parts, overlaps)
+    for first, second in pairs:
+        if tensors[first] is tensors[second]:
+            overlaps.append((first, second, True))
+        else:
+            d1, lo1, hi1 = spans[first]
+            d2, lo2, hi2 = spans[second]
+
+            if lo1 < hi2 and lo2 < hi1 and lo1 < hi1 and lo2 < hi2 and d1 == d2:
+                overlaps.append((first, second, False))
+
+    return (*parts, tuple(overlaps))
 
 
 def _structural_memory_span(device, shape, strides, data_ptr, element_size):
@@ -1131,6 +1181,12 @@ def _verified_runtime_launch(launch, abi=None):
     structural_scalar_sources = (
         _structural_scalar_sources(abi) if abi is not None else frozenset()
     )
+    tensor_type = getattr(sys.modules.get("torch"), "Tensor", None)
+    tensor_pairs = (
+        tuple(combinations(range(len(abi.public_args)), 2))
+        if abi is not None and len(abi.public_args) <= 16
+        else None
+    )
 
     def evict(identity, token):
         nonlocal active, active_identity
@@ -1171,11 +1227,16 @@ def _verified_runtime_launch(launch, abi=None):
             and active_snapshot.guard.two_tensor_state is not None
             else None
         )
-        identity = (
-            _two_tensor_call_identity(call_key)
-            if call_key is not None
-            else _runtime_call_identity(args, kwargs)
-        )
+        # Fresh outputs usually release the previous entry before this call.
+        # Defer building an identity until a miss needs a new cache entry.
+        identity = None
+
+        if active_snapshot is not None or prepared_calls:
+            identity = (
+                _two_tensor_call_identity(call_key)
+                if call_key is not None
+                else _runtime_call_identity(args, kwargs)
+            )
 
         if (
             active_snapshot is not None
@@ -1193,7 +1254,7 @@ def _verified_runtime_launch(launch, abi=None):
                 kwargs,
             )
 
-        cached = prepared_calls.pop(identity, None)
+        cached = prepared_calls.pop(identity, None) if identity is not None else None
 
         if cached is not None and cached.matches(
             args,
@@ -1207,7 +1268,9 @@ def _verified_runtime_launch(launch, abi=None):
             return cached.invoker(cached, args, kwargs)
 
         structural_key = (
-            _structural_call_key(abi, structural_scalar_sources, args, kwargs)
+            _structural_call_key(
+                abi, structural_scalar_sources, args, kwargs, tensor_type, tensor_pairs
+            )
             if abi is not None
             else None
         )
@@ -1233,7 +1296,7 @@ def _verified_runtime_launch(launch, abi=None):
         cached_prepared = remember(
             _two_tensor_call_identity(prepared.guard.two_tensor_state)
             if prepared.guard.two_tensor_state is not None
-            else identity,
+            else identity or _runtime_call_identity(args, kwargs),
             prepared,
         )
 

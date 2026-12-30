@@ -443,7 +443,7 @@ class _CapturingKernel:
         calls = self._local.calls
 
         def capture(*args, **kwargs):
-            calls.append((bound_kernel, args, kwargs))
+            calls.append((bound_kernel, grid, args, kwargs))
 
         return capture
 
@@ -542,7 +542,55 @@ def _triton_prepare_invocation(function, kernel):
 
         return None
 
-    def build_direct_invocation(function, args, kwargs):
+    _TRITON_LAUNCH_OPTIONS = frozenset(
+        {"num_warps", "num_stages", "num_ctas", "maxnreg", "enable_warp_specialization"}
+    )
+
+    def _ordered_kernel_args(grid, args, kwargs):
+        if os.environ.get("NINETOOTHED_DIRECT_TRITON_LAUNCH", "1") == "0":
+            return None, None
+
+        if (
+            not isinstance(grid, tuple)
+            or not 1 <= len(grid) <= 3
+            or not all(type(dim) is int and dim > 0 for dim in grid)
+        ):
+            return None, None
+
+        arg_names = getattr(kernel, "arg_names", None)
+
+        if not isinstance(arg_names, (list, tuple)) or len(args) > len(arg_names):
+            return None, None
+
+        ordered = list(args)
+        kw_map = {}
+
+        for name, value in kwargs:
+            if name in _TRITON_LAUNCH_OPTIONS:
+                continue
+
+            kw_map[name] = value
+
+        for name in arg_names[len(args) :]:
+            if name not in kw_map:
+                return None, None
+
+            ordered.append(kw_map.pop(name))
+
+        if kw_map or len(ordered) != len(arg_names):
+            return None, None
+
+        grid_3d = (
+            grid[0],
+            grid[1] if len(grid) > 1 else 1,
+            grid[2] if len(grid) > 2 else 1,
+        )
+
+        return grid_3d, tuple(ordered)
+
+    def build_direct_invocation(
+        function, grid, args, kwargs, *, allow_fast_runner=True
+    ):
         namespace = {"_function": function}
         expressions = []
 
@@ -559,9 +607,72 @@ def _triton_prepare_invocation(function, kernel):
 
         expressions.extend(expression(value) for value in args)
         expressions.extend(f"{name}={expression(value)}" for name, value in kwargs)
-        source = (
-            "def invoke(_args, _kwargs):\n    _function(" + ", ".join(expressions) + ")"
+        orig_call = "_function(" + ", ".join(expressions) + ")"
+        grid_3d, ordered = (
+            _ordered_kernel_args(grid, args, kwargs)
+            if allow_fast_runner
+            else (None, None)
         )
+
+        if grid_3d is None:
+            source = f"def invoke(_args, _kwargs):\n    {orig_call}"
+            exec(_invocation_code(source), namespace)
+
+            return namespace["invoke"]
+
+        fast_exprs = [expression(value) for value in ordered]
+        tensor_exprs = [
+            expression(value) for value in ordered if isinstance(value, CallRef)
+        ]
+        namespace["_kernel"] = kernel
+        namespace["_grid_3d"] = grid_3d
+        namespace["_runner"] = [None]
+
+        if tensor_exprs:
+            align_check = (
+                "(("
+                + " | ".join(f"{expr}.data_ptr()" for expr in tensor_exprs)
+                + ") & 15) == 0"
+            )
+            source = (
+                "def invoke(_args, _kwargs):\n"
+                f"    if {align_check}:\n"
+                "        _r = _runner[0]\n"
+                "        if _r is not None:\n"
+                f"            _r({', '.join(fast_exprs)})\n"
+                "            return\n"
+                f"        _c = {orig_call}\n"
+                "        if (\n"
+                "            _c is not None\n"
+                "            and _c.__class__.__name__ == 'CompiledKernel'\n"
+                "            and not getattr(_kernel, 'used_global_vals', None)\n"
+                "        ):\n"
+                "            try:\n"
+                "                _runner[0] = _c[_grid_3d]\n"
+                "            except Exception:\n"
+                "                pass\n"
+                "        return\n"
+                f"    {orig_call}\n"
+            )
+        else:
+            source = (
+                "def invoke(_args, _kwargs):\n"
+                "    _r = _runner[0]\n"
+                "    if _r is not None:\n"
+                f"        _r({', '.join(fast_exprs)})\n"
+                "        return\n"
+                f"    _c = {orig_call}\n"
+                "    if (\n"
+                "        _c is not None\n"
+                "        and _c.__class__.__name__ == 'CompiledKernel'\n"
+                "        and not getattr(_kernel, 'used_global_vals', None)\n"
+                "    ):\n"
+                "        try:\n"
+                "            _runner[0] = _c[_grid_3d]\n"
+                "        except Exception:\n"
+                "            pass\n"
+            )
+
         exec(_invocation_code(source), namespace)
 
         return namespace["invoke"]
@@ -594,7 +705,7 @@ def _triton_prepare_invocation(function, kernel):
         if len(calls) != 1:
             return None
 
-        bound_kernel, args, kwargs = calls[0]
+        bound_kernel, grid, args, kwargs = calls[0]
         planned_args = tuple(
             plan_value(value, values, static_values, call_sources) for value in args
         )
@@ -622,8 +733,14 @@ def _triton_prepare_invocation(function, kernel):
 
         direct_call = build_direct_invocation(
             planned_call.function,
+            grid,
             planned_call.args,
             planned_call.kwargs,
+            allow_fast_runner=all(
+                callable(getattr(val, "data_ptr", None))
+                for val, src in zip(values, call_sources or ())
+                if src is not None
+            ),
         )
 
         return InvocationPlan(direct_call, False)
