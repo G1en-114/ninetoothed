@@ -624,8 +624,38 @@ def _triton_prepare_invocation(function, kernel):
         tensor_exprs = [
             expression(value) for value in ordered if isinstance(value, CallRef)
         ]
+
+        def _make_direct_runner(compiled):
+            runner = compiled[grid_3d]
+            src = getattr(compiled, "src", None)
+            signature = getattr(src, "signature", None)
+            fn = getattr(src, "fn", None)
+            arg_names = getattr(fn, "arg_names", None)
+
+            if (
+                isinstance(signature, dict)
+                and isinstance(arg_names, (list, tuple))
+                and len(arg_names) == len(fast_exprs)
+                and len(signature) < len(fast_exprs)
+            ):
+                keep = tuple(
+                    index
+                    for index, name in enumerate(arg_names)
+                    if name in signature or index in signature
+                )
+
+                if len(keep) != len(signature):
+                    return None
+
+                def _filtered_runner(*call_args):
+                    return runner(*(call_args[index] for index in keep))
+
+                return _filtered_runner
+
+            return runner
+
         namespace["_kernel"] = kernel
-        namespace["_grid_3d"] = grid_3d
+        namespace["_make_direct_runner"] = _make_direct_runner
         namespace["_runner"] = [None]
 
         if tensor_exprs:
@@ -648,7 +678,7 @@ def _triton_prepare_invocation(function, kernel):
                 "            and not getattr(_kernel, 'used_global_vals', None)\n"
                 "        ):\n"
                 "            try:\n"
-                "                _runner[0] = _c[_grid_3d]\n"
+                "                _runner[0] = _make_direct_runner(_c)\n"
                 "            except Exception:\n"
                 "                pass\n"
                 "        return\n"
@@ -668,7 +698,7 @@ def _triton_prepare_invocation(function, kernel):
                 "        and not getattr(_kernel, 'used_global_vals', None)\n"
                 "    ):\n"
                 "        try:\n"
-                "            _runner[0] = _c[_grid_3d]\n"
+                "            _runner[0] = _make_direct_runner(_c)\n"
                 "        except Exception:\n"
                 "            pass\n"
             )

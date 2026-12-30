@@ -229,3 +229,66 @@ def test_dense_key_handles_literals_keywords_and_scalar_tensor_bindings():
     assert _cache_key(x, 7, x) != _cache_key(x, 8, x)
     assert _cache_key(x, y, out=out, scalars={"y"}) is None
     assert _cache_key(x, y, out=out, scalars={"out"}) is None
+
+
+def test_direct_triton_runner_filters_constexpr_signature_args():
+    from ninetoothed.backends.materializers.triton import _triton_prepare_invocation
+
+    recorded = []
+
+    class CompiledKernel:
+        def __init__(self, signature):
+            self.src = SimpleNamespace(
+                signature=signature,
+                fn=SimpleNamespace(arg_names=("x", "n", "BLOCK")),
+            )
+
+        def __getitem__(self, grid):
+            def runner(*args):
+                recorded.append((grid, args))
+
+            return runner
+
+    class FakeKernel:
+        arg_names = ("x", "n", "BLOCK")
+        used_global_vals = None
+
+        def __init__(self, signature):
+            self._signature = signature
+
+        def __getitem__(self, grid):
+            def launch(*args, **kwargs):
+                recorded.append(("orig", grid, args, kwargs))
+
+                return CompiledKernel(self._signature)
+
+            return launch
+
+    class FakeTensor:
+        shape = (16,)
+        dtype = torch.float32
+
+        def data_ptr(self):
+            return 64
+
+    fake_kernel = FakeKernel({"x": "*fp32", "n": "i32"})
+    namespace = {"fake_kernel": fake_kernel}
+    exec(
+        "def launch(x, n):\n    fake_kernel[(4,)](x, n, BLOCK=256, num_warps=4)\n",
+        namespace,
+    )
+
+    plan = _triton_prepare_invocation(namespace["launch"], fake_kernel)
+    tensor = FakeTensor()
+    invoke = plan(
+        (tensor, 16),
+        static_values=(tensor, 16),
+        call_sources=(("positional", 0), None),
+    )
+    assert invoke is not None
+
+    invoke((tensor, 16), (tensor, 16), {})
+    invoke((tensor, 16), (tensor, 16), {})
+
+    assert recorded[0][0] == "orig"
+    assert recorded[1] == ((4, 1, 1), (tensor, 16))
