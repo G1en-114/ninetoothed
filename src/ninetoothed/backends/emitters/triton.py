@@ -256,7 +256,7 @@ class TritonTarget(EmitterTarget):
         return name if info.ndim == 0 else f"tl.full((), 1, {name}.dtype.element_ty)"
 
     def value_dtype(self, value: str) -> str:
-        return f"(_nt_cast_like(tl.full((), 1, tl.int32), {value})).dtype"
+        return f"({value}).dtype"
 
     def vector_element(self, value: str, index: str) -> str:
         return f"_nt_vector_element({value}, {index})"
@@ -320,7 +320,7 @@ class TritonTarget(EmitterTarget):
         return f"{value}.to(tl.{common.normalize_dtype(dtype)})"
 
     def cast_like(self, value, reference):
-        return f"_nt_cast_like({value}, {reference})"
+        return f"tl.cast({value}, ({reference}).dtype)"
 
     def render_block_dot(self, operation, args):
         precision = operation.attrs.get("input_precision")
@@ -1083,7 +1083,7 @@ import triton.language as tl
 from math import floor
 from triton.language.extra import libdevice
 {_RUNTIME_REDUCTION_IDENTITY if "_nt_reduction_identity(" in body else ""}
-{_CAST_LIKE if "_nt_cast_like(" in body or "_nt_exp_input(" in body else ""}
+{_CAST_LIKE if "_nt_cast_like(" in body else ""}
 {_NT_WHERE_LIKE if "_nt_where_like(" in body else ""}
 {_EXP_INPUT if "_nt_exp_input(" in body else ""}
 {_VECTOR_ELEMENT if "_nt_vector_element(" in body else ""}
@@ -1303,13 +1303,12 @@ _EXP_INPUT = """
 
 @triton.jit
 def _nt_exp_input(value):
-    tensor_value = _nt_cast_like(value, value)
-    if tensor_value.dtype == tl.float16:
-        return tensor_value.to(tl.float32)
-    elif tensor_value.dtype == tl.bfloat16:
-        return tensor_value.to(tl.float32)
+    if value.dtype == tl.float16:
+        return value.to(tl.float32)
+    elif value.dtype == tl.bfloat16:
+        return value.to(tl.float32)
     else:
-        return tensor_value
+        return value
 """
 
 

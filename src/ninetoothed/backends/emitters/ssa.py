@@ -1425,16 +1425,24 @@ def _emit_value(name: str, ctx: _EmitContext) -> str:
                 dtype=op.results[0].type.dtype if op.results else "float32",
             )
 
-            if result_type.dtype is None:
-                identity = ctx.target.reduction_identity(
-                    f"({operand}).dtype", operator, "()"
-                )
-            else:
-                identity = _reduction_identity(operator, result_type, ctx.target)
-
             mask = _reduction_input_mask(
                 op.operands[0], _current_coords(operand_axes, ctx), ctx
             )
+
+            if result_type.dtype is None and mask is not None:
+                if not operand.isidentifier():
+                    operand_local = f"{local}_in"
+                    ctx.lines.append(f"{operand_local} = {operand}")
+                    operand = operand_local
+
+                if operator == "sum" and _is_floating_ssa_value(op.operands[0], ctx):
+                    identity = "0.0"
+                else:
+                    identity = ctx.target.reduction_identity(
+                        f"({operand}).dtype", operator, "()"
+                    )
+            elif mask is not None:
+                identity = _reduction_identity(operator, result_type, ctx.target)
 
             if mask is not None:
                 operand = ctx.target.where(mask, operand, identity)
@@ -1470,9 +1478,19 @@ def _emit_value(name: str, ctx: _EmitContext) -> str:
                 # A padded column or an invalid source coordinate must contribute
                 # the reduction identity, even when the load has a different fill.
                 if op.results[0].type.dtype is None:
-                    identity = ctx.target.reduction_identity(
-                        f"({operand}).dtype", operator, "()"
-                    )
+                    if not operand.isidentifier():
+                        operand_local = f"{local}_in"
+                        ctx.lines.append(f"{operand_local} = {operand}")
+                        operand = operand_local
+
+                    if operator == "sum" and _is_floating_ssa_value(
+                        op.operands[0], ctx
+                    ):
+                        identity = "0.0"
+                    else:
+                        identity = ctx.target.reduction_identity(
+                            f"({operand}).dtype", operator, "()"
+                        )
                 else:
                     identity = _reduction_identity(
                         operator, op.results[0].type, ctx.target
@@ -2740,6 +2758,42 @@ def _serial_reduction_init(
     init = _reduction_identity(operator, result_type, ctx.target)
 
     return result_type, init
+
+
+def _is_floating_ssa_value(name: str, ctx: _EmitContext, _seen=None) -> bool:
+    if _seen is None:
+        _seen = set()
+
+    if name in _seen:
+        return False
+
+    _seen.add(name)
+    value_type = ctx.value_types.get(name)
+
+    if value_type is not None and value_type.dtype is not None:
+        return value_type.dtype in {"float16", "bfloat16", "float32", "float64"}
+
+    op = ctx.operations.get(name)
+
+    if op is None:
+        return False
+
+    if op.opcode in {
+        "math.exp",
+        "math.exp2",
+        "math.log",
+        "math.log2",
+        "math.sigmoid",
+        "arith.truediv",
+    }:
+        return True
+
+    if op.opcode in {"arith.mul", "arith.add", "arith.sub", "arith.neg", "select"}:
+        return any(
+            _is_floating_ssa_value(operand, ctx, _seen) for operand in op.operands
+        )
+
+    return False
 
 
 def _reduction_identity(operator: str, type_: ssa.Type, target: _Target) -> str:
